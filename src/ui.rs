@@ -212,24 +212,16 @@ pub fn App() -> Element {
         }
     });
     let mut busy = use_signal(|| false);
+    let mut auto_preview = use_signal(|| None::<crate::service::Request>);
     let mut device_panel = use_signal(|| false);
     let mut inspector_tab = use_signal(|| "规格");
     let mut usb_mode = use_signal(|| false);
-    let mut usb_ports = use_signal(Vec::<(String, String)>::new);
-    let mut usb_port = use_signal(String::new);
-    let mut refresh_ports = move || match crate::printer::usb::ports() {
-        Ok(ports) => {
-            if !ports.iter().any(|(path, _)| path == &*usb_port.peek()) {
-                usb_port.set(String::new());
-            }
-            usb_ports.set(ports);
+    let mut target_alias = use_signal(String::new);
+    use_future(move || async move {
+        if let Err(e) = crate::service::ensure() {
+            notice.set((e, true))
         }
-        Err(e) => {
-            usb_ports.set(Vec::new());
-            usb_port.set(String::new());
-            notice.set((e, true));
-        }
-    };
+    });
     let mut selected_model = use_signal(Model::default);
     let mut select_item = move |i: usize| {
         field.set(i);
@@ -324,7 +316,7 @@ pub fn App() -> Element {
             } else {
                 let model = selected_model.peek().name();
                 bluetooth_loss.set(Some(format!(
-                    "{model} 蓝牙连接已断开。请检查打印机电源和距离，然后重新连接。"
+                    "{model} 已离线。服务会继续查找 USB 和蓝牙连接。"
                 )));
                 if !notice.peek().1 {
                     notice.set((String::new(), false));
@@ -576,7 +568,7 @@ pub fn App() -> Element {
         100.0 * f64::from(radius) / f64::from(w),
         100.0 * f64::from(radius) / f64::from(h)
     );
-    let transport = if usb_mode() { "USB" } else { "蓝牙" };
+
     let layout_name = match cut.combined {
         Some(true) => "组合标签 · ",
         Some(false) => "单张标签 · ",
@@ -690,16 +682,28 @@ pub fn App() -> Element {
                     onpointerleave:move |event| { if event.pointer_id() == active.pointer { drag.set(None); } }
                 }
             }
-            if quality_open(){
+            if let Some(r)=auto_preview(){
+                crate::service::panel::Review{initial:r,editable:true,on_close:move |_|auto_preview.set(None),on_apply:move |r|match crate::service::db::open().and_then(|mut c|crate::service::db::submit_from(&mut c,&r,"桌面")){Ok(_)=>{auto_preview.set(None);notice.set(("已加入打印队列".into(),false))},Err(e)=>notice.set((e,true))}}
+            }else if device_panel(){
+                crate::service::panel::Center {open:device_panel,notice,
+                    on_target:move |m:crate::service::db::Machine|{
+                        if device_key()!=m.id{quality_profile.set(None);p2_density.set(crate::p2::DEFAULT_DENSITY);}
+                        selected_model.set(m.model);usb_mode.set(m.usb);device_key.set(m.id.clone());target_alias.set(m.alias.clone());
+                        if let Ok(stocks)=crate::service::media_list(){if let Some(s)=stocks.into_iter().find(|s|Some(s.id.to_string())==m.media){template.write().media=s;page.set(0)}}
+                        connection.set(Some(Arc::new(Mutex::new(Model::client(m)))));device_panel.set(false);
+                    },
+                    on_offline:move |model|{connection.set(None);device_key.set(String::new());selected_model.set(model);template.write().media=Media::for_model(model);page.set(0);device_panel.set(false)}
+                }
+            }else if quality_open(){
                 crate::quality::panel::QualityPanel {media:media.clone(),device:device_key(),connection,active:quality_profile,open:quality_open,notice,busy,density:p2_density}
             } else {
             header { class: "bar",
                 div { class: "brand", h1 { "{project_name}" } span { class: "muted", "{physical_caption}" } }
                 div { class:"actions job-actions",
-                    button { class:"device-switch", r#type:"button", "aria-expanded":device_panel(), "aria-controls":"device-settings",
+                    button { class:"device-switch", r#type:"button", "aria-expanded":device_panel(), disabled:is_busy,
                         onclick:move |_| device_panel.toggle(),
                         span {class:if linked {"device-dot connected"} else {"device-dot"}}
-                        if linked { "{model_name} · {transport}" } else { "连接打印机" }
+                        if linked { "{target_alias} · 打印中心" } else { "打印中心" }
                     }
                     if model == Model::P2 {
                         label { class:"printer-density", "打印浓度", select { disabled:is_busy, value:"{p2_density}", onchange:move |e| {
@@ -721,88 +725,6 @@ pub fn App() -> Element {
                         }
                     }
                 }
-                if device_panel() {
-                    section { id:"device-settings",class:"device-settings","aria-label":"设备连接",
-                    if !linked {
-                    div { class:"device-choice", select { class:"printer-model", "aria-label":"打印机型号", disabled:is_busy || linked, value:"{model_name}", onchange: move |e| {
-                        if busy() || connection.read().is_some() { return; }
-                        let next = match e.value().as_str() {
-                            "P0" => Model::P0, "P2" => Model::P2, "N1" => Model::N1, _ => return,
-                        };
-                        let builtin = core::builtin_media().iter().any(|(_, m, _)| *m == template.read().media);
-                        if builtin { template.write().media = Media::for_model(next); }
-                        selected_model.set(next);
-                        if next == Model::N1 && usb_mode() { refresh_ports(); }
-                        page.set(0);
-                    },
-                        option { value:"N1", "精臣 N1" }
-                        option { value:"P0", "德佟 P0（仅排版）" }
-                        option { value:"P2", "德佟 P2" }
-                    } }
-                        if model != Model::P0 { div { class:"transport-picker", role:"group","aria-label":"连接方式",
-                            for (usb,label) in [(false,"蓝牙"),(true,"USB")] {
-                                button {r#type:"button",disabled:is_busy,"aria-pressed":usb_mode()==usb,onclick:move |_| {
-                                    usb_mode.set(usb);
-                                    if usb && model==Model::N1 { refresh_ports(); }
-                                },"{label}"}
-                            }
-                        }
-                        }
-                        if usb_mode() && model == Model::N1 {
-                            div { class:"device-choice port-choice", select { class:"usb-port", title:"{usb_port}", "aria-label":"USB 串口", disabled:is_busy || linked, value:"{usb_port}", onchange:move |e| usb_port.set(e.value()),
-                                option { value:"", if usb_ports.read().is_empty() {"未发现 USB 串口"} else {"选择打印机端口"} }
-                                for (path,label) in usb_ports.read().iter() {
-                                    option { key:"{path}", value:"{path}", "{label}" }
-                                }
-                            }
-                            }
-                            button { r#type:"button", disabled:is_busy, onclick:move |_| refresh_ports(), "刷新端口" }
-                        }
-                    }
-                    if linked { span { class:"status good", "{model_name} · {transport} 已连接" } }
-                    button { id:"connect-printer", hidden:model == Model::P0, r#type: "button", disabled: is_busy || (!linked && model == Model::N1 && usb_mode() && usb_port.read().is_empty()), onclick: move |_| {
-                        if busy() { return; }
-                        busy.set(true);
-                        let previous = connection.write().take();
-                        if let Some(printer) = previous {
-                            notice.set(("正在断开打印机…".into(), false));
-                            spawn(async move {
-                                let result = printer.lock().await.disconnect().await;
-                                busy.set(false);
-                                notice.set(match result { Ok(())=>(format!("{model_name} · {transport} 已断开。"),false), Err(e)=>(e,true) });
-                            });
-                        } else {
-                            notice.set((format!("正在搜索并识别 {model_name}…"), false));
-                            spawn(async move {
-                                let port = (model == Model::N1 && usb_mode()).then(|| usb_port());
-                                match model.connect(usb_mode(),port).await {
-                                    Ok(mut printer) => {
-                                        device_key.set(printer.name().to_owned());
-                                        if quality_profile.peek().as_ref().is_some_and(|p|p.device!=printer.name()){quality_profile.set(None);}
-                                        let mut message=format!("已连接：{}",printer.name());
-                                        if let Device::N1(n1) = &mut printer {
-                                            match n1.read_stock_barcode().await {
-                                                Some(code) => {
-                                                    if let Some((_,media,_))=core::builtin_media().iter().find(|(m,_,codes)| *m==Model::N1 && codes.contains(&code.as_str())) {
-                                                        template.write().media=media.clone();
-                                                        message=format!("已识别耗材：{}（{code}）",media.name);
-                                                    } else {message=format!("耗材编码 {code} 未匹配规格，请核对标签规格。");}
-                                                }
-                                                None=>message.push_str("。未读到耗材编码，请核对标签规格。"),
-                                            }
-                                        }
-                                        notice.set((message,false));
-                                        connection.set(Some(Arc::new(Mutex::new(printer))));
-                                        device_panel.set(false);
-                                    }
-                                    Err(e)=>notice.set((e,true)),
-                                }
-                                busy.set(false);
-                            });
-                        }
-                    }, if linked { "断开连接" } else { "连接" } }
-                    }
-                }
                 if !error && !msg.is_empty() {
                     span { class:"toolbar-notice muted", role:"status", "{msg}" }
                 }
@@ -822,7 +744,7 @@ pub fn App() -> Element {
                                         let offset = 4 + 8 * (i as u32 % 8);
                                         let x = offset.min(across.saturating_sub(w));
                                         let y = offset.min(down.saturating_sub(h));
-                                        template.write().elements.push(Field {rotation:0,stroke_dots:1,filled:false,id:uuid::Uuid::new_v4(), picture:None, kind, text: text.into(), x:x.into(), y:y.into(), w, h, font_family:None,font_size:(kind == Kind::Text).then_some(22), module_size:matches!(kind, Kind::Barcode | Kind::Qr).then_some(2)});
+                                        template.write().elements.push(Field {adaptive:false, rotation:0,stroke_dots:1,filled:false,id:uuid::Uuid::new_v4(), picture:None, kind, text: text.into(), x:x.into(), y:y.into(), w, h, font_family:None,font_size:(kind == Kind::Text).then_some(22), module_size:matches!(kind, Kind::Barcode | Kind::Qr).then_some(2)});
                                         select_item(i);
                                     }, svg {view_box:"0 0 24 24","aria-hidden":"true",path { d:icon }} span {"{label}"} }
                                 }
@@ -922,6 +844,11 @@ pub fn App() -> Element {
                         if model==Model::P2 && p2_density()==0 {span {class:"muted",title:current_level().err().unwrap_or_default(),match current_level(){Ok(l)=>rsx!{"本页浓度 {l}"},Err(_)=>rsx!{"本页需手选"}}}}
                         div { class:"actions",
                             button { r#type:"button", title:"顺时针旋转编辑视图 90°", onclick:move |_| view_turns.set((turns + 1) % 4), "旋转视图 · {angle}°" }
+                        button{disabled:is_busy||model==Model::P0,onclick:move |_|{
+                            let t=template();let row=batch_rows.read().as_ref().ok().and_then(|v|v.get(current_page)).cloned().unwrap_or_default();
+                            let seq=Sequence{start:start(),step:step(),pad:pad()}.at(current_page).unwrap_or_default();
+                            auto_preview.set(Some(crate::service::Request{job_id:uuid::Uuid::new_v4(),sequence:seq,device:device_key().parse().ok(),media:Some(t.media.id),material:String::new(),title:t.name.clone(),fields:row,qr:None,barcode:None,image:None,template:Some(t),allow_split:false,copies:1,density:(model==Model::P2 && p2_density()>0).then_some(p2_density()),raster:None}));
+                        },"自动排版"}
                         button { r#type:"button", disabled:!can_print || invalid_page, onclick:move |_| {overrides.write().clear();review_index.set(0);confirm_print.set(Some(PrintScope::Current(current_page)))}, "试打当前页" }
                         }
                     }
@@ -1064,6 +991,7 @@ pub fn App() -> Element {
                                         }
                                     } } }
                                 }
+                                label {"自动排版时自适应" input{type:"checkbox",checked:object.adaptive,disabled:is_busy,onchange:move|e|edit_item(template,canvas_items,field(),|item|item.adaptive=e.checked())}}
                                 label { "元素旋转", select { disabled:is_busy, value:"{object.rotation}", onchange:move |e| {
                                     if let Ok(angle @ (0 | 90 | 180 | 270)) = e.value().parse::<u16>() {
                                         edit_item(template,canvas_items,field(),|item| item.rotation = angle);
@@ -1489,9 +1417,9 @@ pub fn App() -> Element {
                                     stop_requested.set(false);
                                     notice.set(("正在准备打印图像…".into(), false));
                                     spawn(async move {
-                                        let pages = tokio::task::spawn_blocking(move || {
+                                        let raster_stock=stock.clone();let pages = tokio::task::spawn_blocking(move || {
                                             if let Some(label) = calibration { return Ok(vec![label.page]); }
-                                            items.iter().map(|svg| model.rasterize(svg, &stock)).collect::<Result<Vec<_>,_>>()
+                                            items.iter().map(|svg| model.rasterize(svg, &raster_stock)).collect::<Result<Vec<_>,_>>()
                                         }).await;
                                         match pages {
                                             Ok(Ok(pages)) => {
@@ -1507,7 +1435,7 @@ pub fn App() -> Element {
                                                         let density=page_levels.get(index).copied().unwrap_or(density);
                                                         if stop_requested() { break; }
                                                         notice.set((format!("正在打印第 {} / {} 张…",completed+1,total),false));
-                                                        match printer.print_page(buf, density).await {
+                                                        match printer.print_stock(buf, density,&stock).await {
                                                             Ok(())=>completed+=1,
                                                             Err(reason)=>{ failure=Some(reason); break; }
                                                         }

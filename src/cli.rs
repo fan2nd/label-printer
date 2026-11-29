@@ -29,6 +29,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// 多设备 MQTT 打印中心
+    Service(crate::service::Args),
     /// P2 打印质量校准
     Quality(crate::quality::command::QualityArgs),
     /// 列出内置耗材规格
@@ -135,6 +137,7 @@ impl Content {
                     name: "CLI".into(),
                     media: stock.1.clone(),
                     elements: vec![Field {
+                        adaptive: false,
                         id: uuid::Uuid::new_v4(),
                         kind: Kind::Text,
                         text: "{内容}".into(),
@@ -178,6 +181,7 @@ impl Content {
 
 pub fn run() -> Result<(), String> {
     match Cli::parse().command {
+        Command::Service(args) => args.execute()?,
         Command::Quality(args) => args.run()?,
         Command::Ports => {
             for (path, name) in crate::printer::usb::ports()? {
@@ -268,7 +272,7 @@ pub fn run() -> Result<(), String> {
                     let mut device = model
                         .connect(matches!(transport, Transport::Usb), port)
                         .await?;
-                    let sent = device.print_page(&page, level).await;
+                    let sent = device.print_stock(&page, level, &media).await;
                     let closed = device.disconnect().await;
                     sent?;
                     println!("{} 已发送 1 张。", model.name());

@@ -21,6 +21,8 @@ mod printer;
 #[cfg(feature = "desktop")]
 mod quality;
 mod raster;
+#[cfg(feature = "desktop")]
+mod service;
 mod stock;
 mod storage;
 mod symbol;

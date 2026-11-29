@@ -59,6 +59,7 @@ pub fn import(path: &Path, media: &Media) -> Result<Field, String> {
     let (mw, mh) = media.canvas_size();
     let (w, h) = fit(width, height, mw, mh);
     Ok(Field {
+        adaptive: false,
         rotation: 0,
         stroke_dots: 1,
         filled: false,
@@ -84,6 +85,9 @@ pub fn import(path: &Path, media: &Media) -> Result<Field, String> {
 }
 
 impl Picture {
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
     pub fn validate(&self) -> Result<(), String> {
         if !(1..=MAX_MEDIA_LENGTH_DOTS).contains(&self.width)
             || !(1..=MAX_MEDIA_WIDTH_DOTS).contains(&self.height)

@@ -6,10 +6,12 @@ license = "MIT"
 
 [features]
 default = ["desktop"]
-desktop = ["ble", "dep:clap", "dep:dioxus", "dep:rfd"]
+desktop = ["dep:rusqlite", "dep:rumqttc", "ble", "dep:clap", "dep:dioxus", "dep:rfd"]
 ble = ["dep:hidapi", "dep:serialport", "dep:btleplug", "dep:futures", "dep:tokio", "dep:dbus"]
 
 [dependencies]
+rusqlite = {version="0.37",features=["bundled"],optional=true}
+rumqttc = {version="0.25",default-features=false,features=["use-rustls"],optional=true}
 clap = { version = "4", features = ["derive"], optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
 serde = { version = "1.0", features = ["derive", "rc"] }

@@ -177,7 +177,7 @@ impl QualityArgs {
                                     (0..plan.count()).filter(|i| sheet.is_none_or(|x| x == i + 1))
                                 {
                                     let page = plan.render(&p, l, i)?.page;
-                                    d.print_page(&page, l).await.map_err(|e| {
+                                    d.print_stock(&page, l, &p.media).await.map_err(|e| {
                                         format!("D{l} 第 {} 页待核对，后续未发送：{e}", i + 1)
                                     })?;
                                     println!("D{l} 第 {} 页已发送", i + 1);

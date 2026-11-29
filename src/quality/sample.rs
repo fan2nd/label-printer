@@ -126,6 +126,7 @@ fn tile(i: usize, dpi: u32, font: &str, height: usize) -> Result<Tile, String> {
     let code = symbol::encode(kind, if i == 9 { "P2" } else { "4030" })?;
     let margin = if i == 9 { 8 } else { 20 };
     let field = Field {
+        adaptive: false,
         id: Uuid::nil(),
         kind,
         text: String::new(),

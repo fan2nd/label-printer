@@ -97,32 +97,22 @@ pub struct Printer {
 }
 
 impl Printer {
-    pub async fn connect() -> Result<Self, String> {
-        tokio::task::spawn_blocking(|| {
+    pub async fn connect_path(path: std::ffi::CString) -> Result<Self, String> {
+        tokio::task::spawn_blocking(move || {
             let api = HidApi::new().map_err(|e| format!("无法启用 USB HID：{e}"))?;
-            let mut found = None;
-            for info in api
-                .device_list()
-                .filter(|i| i.vendor_id() == 0x3533 && i.product_id() == 0x5a11)
-            {
-                let device = info
-                    .open_device(&api)
-                    .map_err(|e| format!("无法打开德佟 USB HID：{e}"))?;
-                let body = query(&device, 0x79, &[])?;
-                let name = std::str::from_utf8(body.strip_suffix(&[0]).unwrap_or(&body))
-                    .map_err(|_| "无法读取 P2 设备名。")?;
-                if !super::is_p2(name) {
-                    continue;
-                }
-                if found.is_some() {
-                    return Err("检测到多台 USB P2，请只连接目标打印机。".into());
-                }
-                found = Some(Self {
-                    name: name.to_owned(),
-                    device: Some(device),
-                });
+            let device = api
+                .open_path(&path)
+                .map_err(|e| format!("无法打开 USB HID：{e}"))?;
+            let body = query(&device, 0x79, &[])?;
+            let name = std::str::from_utf8(body.strip_suffix(&[0]).unwrap_or(&body))
+                .map_err(|_| "无法读取 P2 设备名。")?;
+            if !super::is_p2(name) {
+                return Err("该 USB 设备并非 P2。".into());
             }
-            found.ok_or_else(|| "未找到 USB P2，请检查打印机电源和 USB 数据线。".into())
+            Ok(Self {
+                name: name.to_owned(),
+                device: Some(device),
+            })
         })
         .await
         .map_err(|e| e.to_string())?

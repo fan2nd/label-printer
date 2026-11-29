@@ -3,11 +3,8 @@ pub mod usb;
 // Wire behavior adapted from iscarelli/niimbot-web-bluetooth 2.6.0 (MIT);
 // see THIRD-PARTY-NIIMBOT.txt and https://www.npmjs.com/package/niimbot-web-bluetooth/v/2.6.0.
 use btleplug::{
-    api::{
-        Central, CharPropFlags, Characteristic, Manager as _, Peripheral as _, ScanFilter,
-        ValueNotification, WriteType,
-    },
-    platform::{Adapter, Manager, Peripheral},
+    api::{CharPropFlags, Characteristic, Peripheral as _, ValueNotification, WriteType},
+    platform::{Adapter, Peripheral},
 };
 use futures::{FutureExt, Stream, StreamExt};
 use std::{collections::VecDeque, pin::Pin, time::Duration};
@@ -160,48 +157,11 @@ impl Ble {
 }
 
 impl Printer {
-    pub async fn connect() -> Result<Self, String> {
-        let manager = Manager::new()
-            .await
-            .map_err(|_| "无法启用系统蓝牙，请检查权限和蓝牙服务。".to_string())?;
-        let adapters = manager
-            .adapters()
-            .await
-            .map_err(|_| "无法读取蓝牙适配器。".to_string())?;
-        let mut candidates = Vec::new();
-        let mut scanned = false;
-        for adapter in adapters {
-            if timeout(
-                Duration::from_secs(4),
-                adapter.start_scan(ScanFilter::default()),
-            )
-            .await
-            .is_ok_and(|r| r.is_ok())
-            {
-                scanned = true;
-                // N1 can omit the service UUID from advertisements; filter by name.
-                sleep(Duration::from_secs(4)).await;
-                let devices = adapter.peripherals().await.unwrap_or_default();
-                let _ = timeout(Duration::from_secs(2), adapter.stop_scan()).await;
-                for peripheral in devices {
-                    let Ok(Some(properties)) = peripheral.properties().await else {
-                        continue;
-                    };
-                    let Some(name) = properties.local_name else {
-                        continue;
-                    };
-                    if name == "N1" || name.starts_with("N1-") || name.starts_with("N1_") {
-                        candidates.push((adapter.clone(), peripheral, name));
-                    }
-                }
-            }
-        }
-        let (adapter, peripheral, name) = match candidates.len() {
-            0 if !scanned => return Err("蓝牙扫描不可用，请确认系统蓝牙已开启。".into()),
-            0 => return Err("未找到 N1，请打开打印机并让手机 App 断开蓝牙。".into()),
-            1 => candidates.pop().unwrap(),
-            _ => return Err("发现多台 N1，请只开启要连接的一台后重试。".into()),
-        };
+    pub async fn connect_endpoint(
+        adapter: Adapter,
+        peripheral: Peripheral,
+        name: String,
+    ) -> Result<Self, String> {
         let result = timeout(
             Duration::from_secs(16),
             Self::open(adapter, peripheral.clone(), name),

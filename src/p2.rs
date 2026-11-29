@@ -3,11 +3,8 @@
 mod ble_page;
 pub mod usb;
 use btleplug::{
-    api::{
-        Central, CharPropFlags, Characteristic, Manager as _, Peripheral as _, ScanFilter,
-        WriteType,
-    },
-    platform::{Manager, Peripheral},
+    api::{CharPropFlags, Characteristic, Peripheral as _, WriteType},
+    platform::Peripheral,
 };
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
@@ -79,7 +76,7 @@ fn ink_command(row: &[u8]) -> Option<Vec<u8>> {
     Some(cmd)
 }
 
-fn is_p2(name: &str) -> bool {
+pub(crate) fn is_p2(name: &str) -> bool {
     let matches_model = |n: &str| matches!(n.trim().split(['-', '_']).next(), Some("P2"));
     matches_model(name)
         || name
@@ -98,51 +95,11 @@ pub struct Printer {
 }
 
 impl Printer {
-    pub async fn connect() -> Result<Self, String> {
-        let manager = timeout(Duration::from_secs(5), Manager::new())
-            .await
-            .map_err(|_| "启用蓝牙超时。")?
-            .map_err(|_| "无法启用蓝牙，请检查系统权限。")?;
-        let adapters = timeout(Duration::from_secs(5), manager.adapters())
-            .await
-            .map_err(|_| "读取蓝牙适配器超时。")?
-            .map_err(|_| "无法读取蓝牙适配器。")?;
-        let mut found = Vec::new();
-        let mut scanned = false;
-        for adapter in adapters {
-            if !timeout(
-                Duration::from_secs(5),
-                adapter.start_scan(ScanFilter::default()),
-            )
-            .await
-            .is_ok_and(|r| r.is_ok())
-            {
-                continue;
-            }
-            scanned = true;
-            sleep(Duration::from_secs(7)).await;
-            let devices = timeout(Duration::from_secs(3), adapter.peripherals()).await;
-            let _ = timeout(Duration::from_secs(2), adapter.stop_scan()).await;
-            let Ok(Ok(devices)) = devices else { continue };
-            for peripheral in devices {
-                if let Ok(Ok(Some(props))) =
-                    timeout(Duration::from_secs(2), peripheral.properties()).await
-                {
-                    if let Some(name) = props.local_name.filter(|name| is_p2(name)) {
-                        found.push((adapter.clone(), peripheral, name));
-                    }
-                }
-            }
-        }
-        if !scanned {
-            return Err("无法扫描 P2，请开启系统蓝牙并检查权限。".into());
-        }
-        if found.len() > 1 {
-            return Err("发现多台 P2，请只开启目标打印机后重新连接。".into());
-        }
-        let (adapter, peripheral, name) = found
-            .pop()
-            .ok_or("未找到 P2，请开启打印机并断开其他应用的连接。")?;
+    pub async fn connect_endpoint(
+        adapter: btleplug::platform::Adapter,
+        peripheral: Peripheral,
+        name: String,
+    ) -> Result<Self, String> {
         let setup = async {
             peripheral.connect().await.map_err(|_| "无法连接 P2。")?;
             let monitor =

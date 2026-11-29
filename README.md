@@ -36,7 +36,7 @@ target/release/label-printer preview p2 /tmp/label.png --saved '物料标签' --
 
 1. 解压 Windows 运行包，双击 `label-printer.exe`。请将 `WebView2Loader.dll` 与 exe 放在同一目录。
 2. Windows 须有 [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。很多 Windows 10/11 已预装；它是界面运行时，不需要打开浏览器。
-3. N1 使用 USB 时，打开打印机并接入 USB 数据线，点顶部「连接打印机」，选择「精臣 N1」→「USB」→ 打印机对应的端口，点击「连接」。插线后可点「刷新端口」。蓝牙连接时，开启系统蓝牙和打印机，断开已占用设备的手机 App。点顶部「连接打印机」，选择「精臣 N1」或「德佟 P2」，点击连接。附近有多台同型号打印机时，先关闭其他设备。
+3. 开启打印机或插入 USB，打开「打印中心」查看自动连接的机器，登记装纸并设为编辑器目标。蓝牙设备被其他应用占用时先释放连接。
 4. N1 安装受支持的标签及对应色带。P2 将热敏间隙标签居中装入，选择对应纸张规格。用「试打当前页」核对方向、边距和条码，再运行批量打印。
 
 系统适配：Windows 用系统 WinRT BLE，macOS 用 CoreBluetooth，Linux 用 BlueZ/D-Bus；N1 USB 访问系统串口，P2 USB 使用 hidapi 访问 HID 接口。**Windows x64 文件在 Linux 交叉构建，未在 Windows 真机启动；Windows 上的设备连接和打印仍待验证。**
@@ -69,7 +69,7 @@ target/release/label-printer preview n1 /tmp/resistor.png --saved '电阻料盒'
 
 - N1 耗材编码 `05262201` 对应 12 × 25 mm 单张圆角亚银标签。整张点阵为 200 × 96 点。圆角半径尚未实测，预览用 1.5 mm 示意，打印仍保留边角点阵。
 - 在「规格 → 标定四边范围」可预览并试打一张 [N1 四边标定标签](assets/n1-feed-range.svg)。测试发送完整 200 × 96 点，跳过走纸校正和刀模裁切。每端从 0 向内计数，长刻度每 8 点，数字每 16 点。左右尺的阶梯从上到下、上下尺的阶梯从左到右依次为 0～7。例如最外侧可见台阶位于 8 点组的第三级，该边缺 10 点（约 1.25 mm）。按纸宽 × 走纸长计算，有效范围为 (96 − L − R) × (200 − T − B) 点。纸面物理留白用尺量各纸边到对应标尺线端点的距离。
-- N1 连接时会尝试读取耗材 RFID 编码。将实机读到并核实尺寸的编码填入对应 YAML 规格的 `barcodes` 字符串列表后，重新构建即可自动选用该规格。未命中时显示编码并保留当前规格。换卷后重新连接可刷新。[第三方 RFID 协议说明](https://github.com/iscarelli/niimbot-web-bluetooth/blob/main/docs/protocol-v4.md)
+- N1 连接时会尝试读取耗材 RFID 编码。将实机读到并核实尺寸的编码填入对应 YAML 规格的 `barcodes` 字符串列表后，重新构建即可自动选用该规格。换卷后会核对编码，未知耗材可在打印中心登记。[第三方 RFID 协议说明](https://github.com/iscarelli/niimbot-web-bluetooth/blob/main/docs/protocol-v4.md)
 - P2 可选蓝牙或 USB。USB 自动识别 HID 设备，通过命令查询实际型号；部分系统将它显示为 “DP27 Label Printer”。已在同一台 P2 的 USB 和 BLE 上分别发送一张 40 × 30 mm 四边标定图，设备印张计数各增 1。选该规格后，在「规格 → 标定四边范围」可重打。图上的实线位于纸面坐标边缘，虚线内缩 8 点（约 1 mm）。[HID 封装](https://github.com/sb-child/dz-print/blob/8792cac50749c29273ee6fe05ea02af5bbe0abb9/protocol.md) · [USB 缓冲区流控](https://github.com/sb-child/dz-print/blob/8792cac50749c29273ee6fe05ea02af5bbe0abb9/flow-control.md)
 - P2 默认使用 40 × 30 mm 规格。自定义规格最大纸宽 57 mm，203 dpi 下可打印宽度最多 384 点，可打印长度最多 1600 点。窄幅内容按居中装纸转换为完整的 48 字节点阵行。
 - [标签类型库](assets/labels.yaml) 定义内置规格，每个机型的第一项是默认规格。每项填写整数毫米的 `width_mm`、`length_mm`，可选 `name`。Cargo 构建时校验并嵌入规格。每个方向按毫米 × 机型分辨率 ÷ 25.4 四舍五入到整点，纸宽方向再取打印头宽度上限（N1 为 96 点，P2 为 384 点）。在「规格」选择标签。自定义规格可预览；在其他耗材没有验收前，N1 实际发送仅开放上述规格。切换规格不会静默缩放或裁切版面，已有元素超界会提示。
@@ -111,7 +111,7 @@ cargo test --no-default-features --features ble --locked
 | 型号 | 可核查的实现或实机记录 | 本项目状态 |
 | --- | --- | --- |
 | 精臣 N1 | 本项目使用 Rust 实现 USB 串口和 BLE 通信、图像旋转和点阵发送。[USB 驱动](src/printer/usb.rs) · [第三方串口实现](https://github.com/MultiMote/niimbluelib/blob/main/src/client/serial_impl.ts) · [设备入口](src/device.rs) · [协议实现](src/printer.rs) · [点阵转换](src/raster.rs) · [第三方协议参考](https://www.npmjs.com/package/niimbot-web-bluetooth/v/2.6.0) · [许可声明](THIRD-PARTY-NIIMBOT.txt) | 已实现上位机驱动，待本项目实机验收。 |
-| 德佟 P0 | 已查阅的第三方项目分别记录了 P2 蓝牙打印和 DP27P USB 打印，尚缺 P0 的点阵格式、传输与出纸记录。[P2 协议项目](https://github.com/IvanLi-CN/detonger) · [DP27P 驱动](https://github.com/sb-child/dz-print) | 内置 12 × 30 mm、12 × 22 mm 单张圆角规格，可编辑和预览。打印协议待验证。 |
+| 德佟 P0 | 已查阅的第三方项目分别记录了 P2 蓝牙打印和 DP27P USB 打印，本项目已完成 P0 USB 和 BLE 单张点阵试打。[P2 协议项目](https://github.com/IvanLi-CN/detonger) · [DP27P 驱动](https://github.com/sb-child/dz-print) | 12 × 30 mm 圆角纸 USB 与 BLE 试打均已获实物确认，12 × 22 mm 可编辑预览。正式打印中心接入待完成。 |
 | 德佟 P1 / DT01 | 第三方实机抓包记录显示，打印使用经典蓝牙 RFCOMM 通道 1，BLE 可读取状态和计数器。其 Python 打印入口默认选择 `sdk-compact`，编码器会加载随附 SDK。可参考独立抓包记录和传输逻辑。[逆向记录](https://github.com/NicoSeg735/label-printer/blob/main/HISTORIAL_INVESTIGACION.md) · [传输源码](https://github.com/NicoSeg735/label-printer/blob/main/printer.py) | 仅作协议研究。无厂商 SDK 的完整编码与出纸链路待验证。 |
 | 德佟 P2 | 第三方 Rust 项目报告在 P2 上测试了 BLE 打印。协议编码与传输分包实现，公开入口有 `scan`、`connect` 和 `PrinterConnection::print_png`。[项目与测试型号](https://github.com/IvanLi-CN/detonger) · [Rust API](https://github.com/IvanLi-CN/detonger/blob/3ef5904738bb528e8145ab3b9eb71bafc542341f/crates/detonger-printer/src/lib.rs) · [帧格式与点阵编码](https://github.com/IvanLi-CN/detonger/blob/3ef5904738bb528e8145ab3b9eb71bafc542341f/docs/protocol.md) | 本项目依据公开协议独立实现 BLE 驱动，安装时无需上游库。除第三方记录的 49535343 系列外，实机还发现 FF00 服务下的 FF02 可写特征。该通道已用于实机标定试打。[本项目 P2 驱动](src/p2.rs) · [BLE 服务与特征说明](https://github.com/IvanLi-CN/detonger/blob/3ef5904738bb528e8145ab3b9eb71bafc542341f/docs/ble.md) |
 
@@ -142,3 +142,31 @@ label-printer quality list
 ```
 
 USB 打印时将 `ble` 改为 `usb`。在普通打印命令中使用 `--profile UUID` 按内容选档，显式指定 `--density` 可覆盖本次选档。
+
+## 多机打印中心与 MQTT
+
+打开桌面客户端或运行 `label-printer service run` 即开始扫描 USB 和蓝牙。打印中心列出在线和已登记的设备。点设备行可命名工位、登记**实际装入的纸型和纸材**，再点「设为编辑器目标」。N1 自动读取可识别的耗材编码。USB 与蓝牙对应同一物理机时共用队列，每张开始前优先使用 USB；身份有歧义时在设备详情选择另一接口并确认。关闭编辑器后，本机服务继续接单。
+
+在打印中心的「MQTT」填写已有服务器和实例名，或将配置保存为 JSON 后运行 `label-printer service broker broker.json`。例如：
+
+```json
+{"host":"localhost","port":1883,"instance":"workshop","tls":false}
+```
+
+可填写 `username`、`password`，TLS 连接设置 `tls: true` 及对应端口。向 `label-printer/workshop/print` 发布 QoS 1 非保留消息，订阅 `label-printer/workshop/status/+` 接收回执。以下示例按 40 × 30 mm 纸型 UUID 与纸材派单：
+
+```json
+{
+  "job_id": "70507a83-a24a-46c5-8419-b5383eb1bb46",
+  "media": "134ce696-cea5-41d3-bada-64d3609df3f9",
+  "material": "白色热敏纸",
+  "title": "AO3401A",
+  "fields": {"封装": "SOT-23", "用途": "电源防反接"},
+  "qr": "AO3401A"
+}
+```
+
+- 每个新任务使用新的 `job_id`。相同内容重发同一 UUID 返回现有状态，改过内容的重复 UUID 会收到冲突回执。回执包含状态及递增版本，可用版本去除重复回执。
+- 指定设备时填 `device`（打印中心设备 UUID，可由 `service devices` 查询）。同时给出纸型或纸材时会核对装纸。也可指定 `copies`、`barcode`、P2 的 `density` 或内嵌 `template` 模板对象与变量。模板使用 `sequence` 填充序号。默认允许换行和缩字，模板中只有勾选「自动排版时自适应」的元素会随排版调整。
+- 缺匹配设备时保持排队。单张放不下时挂起，可在任务详情修改本次内容、预览、继续。明确设置 `allow_split: true` 才允许拆张。断连时当前张结果不明，核对纸面后选择已出或补打。P2 的「已发送」表示数据已送出。
+- 同一 JSON 可用 `label-printer service preview job.json page.png` 离线预览，使用 `--page 2` 预览拆分后的第二张。用 `service submit job.json` 入队，`service jobs` 查看进度，`service resume UUID printed` 或 `reprint` 处理结果不明的张。挂起任务支持 `retry`、`split`、`density=5`。

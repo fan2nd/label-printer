@@ -117,7 +117,7 @@ pub fn QualityPanel(
                         break;
                     }
                 };
-                if let Err(e) = device.print_page(&s.page, l).await {
+                if let Err(e) = device.print_stock(&s.page, l, &profile.media).await {
                     uncertain.set(Some((l, i)));
                     progress.set(format!("D{l} 第 {} 页待核对", i + 1));
                     notice.set((e, true));

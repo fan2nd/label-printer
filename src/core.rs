@@ -33,6 +33,8 @@ fn default_stroke() -> u32 {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Field {
+    #[serde(default)]
+    pub adaptive: bool,
     #[serde(default = "uuid::Uuid::new_v4")]
     pub id: uuid::Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -256,6 +258,7 @@ impl Template {
             media: Media::default(),
             elements: vec![
                 Field {
+                    adaptive: false,
                     rotation: 0,
                     stroke_dots: 1,
                     filled: false,
@@ -272,6 +275,7 @@ impl Template {
                     h: 28,
                 },
                 Field {
+                    adaptive: false,
                     rotation: 0,
                     stroke_dots: 1,
                     filled: false,
@@ -288,6 +292,7 @@ impl Template {
                     h: 43,
                 },
                 Field {
+                    adaptive: false,
                     rotation: 0,
                     stroke_dots: 1,
                     filled: false,
@@ -1042,6 +1047,7 @@ mod tests {
             name: "test".into(),
             media: Media::default(),
             elements: vec![Field {
+                adaptive: false,
                 rotation: 0,
                 stroke_dots: 1,
                 filled: false,
