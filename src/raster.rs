@@ -6,11 +6,16 @@ use resvg::{
 };
 use std::sync::{Arc, OnceLock};
 
+pub const LABEL_FONT: &str = "Noto Sans Mono CJK SC";
+
 pub(crate) fn fonts() -> Arc<fontdb::Database> {
     static FONTS: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
     FONTS
         .get_or_init(|| {
             let mut db = fontdb::Database::new();
+            db.load_font_data(
+                include_bytes!("../assets/fonts/NotoSansMonoCJKsc-Regular.otf").to_vec(),
+            );
             db.load_system_fonts();
             // Prefer fonts with Chinese glyphs. USVG can resolve additional faces
             // from the same system font database when a glyph is missing.
@@ -107,7 +112,7 @@ pub fn range_label(
                 .replace(">P2<", if usb { ">P2 USB<" } else { ">P2 BLE<" })
                 .into()
         }
-        Model::P0 => return Err("P0 仅支持编辑和预览。".into()),
+        Model::P0 => return Err("P0 暂无边界标定图。".into()),
         Model::N1 => return Err("标定标签需要 N1 的 12 × 25 mm 耗材。".into()),
         Model::P2 => return Err("标定标签需要 P2 的 40 × 30 mm 耗材。".into()),
     };
@@ -163,7 +168,7 @@ pub(crate) fn stock_preview_png(svg: &str, media: &Media) -> Result<String, Stri
     preview_png(&packed, media, across)
 }
 
-fn pack_rotated(
+pub(crate) fn pack_rotated(
     svg: &str,
     media: &Media,
     head_dots: u32,

@@ -1,4 +1,4 @@
-use crate::core::{Field, Kind, Media, MAX_MEDIA_LENGTH_DOTS, MAX_MEDIA_WIDTH_DOTS};
+use crate::core::{Field, Kind, MAX_MEDIA_LENGTH_DOTS, MAX_MEDIA_WIDTH_DOTS};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use image::{
     imageops::{self, FilterType},
@@ -27,7 +27,7 @@ fn fit(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     )
 }
 
-pub fn import(path: &Path, media: &Media) -> Result<Field, String> {
+pub fn import(path: &Path, view_size: (u32, u32)) -> Result<Field, String> {
     let reader = ImageReader::open(path)
         .and_then(|r| r.with_guessed_format())
         .map_err(|_| "无法读取图片文件。")?;
@@ -56,7 +56,7 @@ pub fn import(path: &Path, media: &Media) -> Result<Field, String> {
         MAX_MEDIA_WIDTH_DOTS,
     );
     let gray = imageops::resize(&gray, width, height, FilterType::Triangle);
-    let (mw, mh) = media.canvas_size();
+    let (mw, mh) = view_size;
     let (w, h) = fit(width, height, mw, mh);
     Ok(Field {
         adaptive: false,
@@ -165,8 +165,8 @@ mod tests {
             _ => image::Rgba([128, 128, 128, 255]),
         });
         src.save(&path).unwrap();
-        let media = Media::default();
-        let mut field = import(&path, &media).unwrap();
+        let media = crate::core::Media::default();
+        let mut field = import(&path, media.canvas_size()).unwrap();
         let pic = field.picture.as_mut().unwrap();
         let mask = |p: &Picture| crate::raster::ink_mask(&p.svg(8, 8).unwrap()).unwrap();
         let before = mask(pic);

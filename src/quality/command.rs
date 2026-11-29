@@ -19,7 +19,7 @@ enum Action {
         material: String,
         #[arg(long, default_value = "40x30")]
         media: String,
-        #[arg(long, default_value = "sans-serif")]
+        #[arg(long, default_value = crate::raster::LABEL_FONT)]
         font: String,
     },
     /// 查看样张项目的字段名及可用评价

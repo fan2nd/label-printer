@@ -1,6 +1,7 @@
 pub mod db;
 mod discovery;
 mod layout;
+pub mod manual;
 mod mqtt;
 pub mod panel;
 mod worker;
@@ -19,12 +20,28 @@ fn default_sequence() -> String {
 fn one() -> usize {
     1
 }
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    Usb,
+    Ble,
+}
+impl Transport {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Usb => "USB",
+            Self::Ble => "BLE",
+        }
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub job_id: Uuid,
     #[serde(default = "default_sequence")]
     pub sequence: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<Transport>,
     #[serde(default)]
     pub device: Option<Uuid>,
     #[serde(default)]
@@ -193,7 +210,12 @@ impl Args {
                         "{}  {}  {}  {}  {}",
                         m.id,
                         m.alias,
-                        if m.online { "在线" } else { "离线" },
+                        match (m.usb, m.ble) {
+                            (true, true) => "USB、BLE 在线",
+                            (true, false) => "USB 在线",
+                            (false, true) => "BLE 在线",
+                            _ => "离线",
+                        },
                         m.media.unwrap_or_default(),
                         m.material
                     )
@@ -204,7 +226,19 @@ impl Args {
                     println!(
                         "{}  {}  {}/{}  {}",
                         j.id, j.phase, j.done, j.total, j.reason
-                    )
+                    );
+                    for a in j.attempts {
+                        println!(
+                            "  第 {} 张  {}  {}  本张 {:04X}  回执 {}",
+                            a.page,
+                            a.link,
+                            a.status,
+                            a.token,
+                            a.received
+                                .map(|r| format!("{r:04X}"))
+                                .unwrap_or_else(|| "—".into())
+                        );
+                    }
                 }
             }
             Action::Bind {
@@ -302,6 +336,7 @@ fn preview(c: &rusqlite::Connection, r: &Request) -> Result<Vec<layout::Page>> {
     )
 }
 pub struct Client {
+    pub transport: Option<Transport>,
     pub id: String,
     pub name: String,
 }
@@ -320,6 +355,7 @@ impl Client {
             ));
         }
         let r = Request {
+            transport: self.transport,
             job_id: id,
             sequence: default_sequence(),
             device: Some(Uuid::parse_str(&self.id).map_err(err)?),

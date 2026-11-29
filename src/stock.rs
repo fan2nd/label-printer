@@ -22,7 +22,7 @@ impl Model {
         match self {
             Self::N1 => Some(N1_HEAD_DOTS),
             Self::P2 => Some(P2_HEAD_DOTS),
-            Self::P0 => None,
+            Self::P0 => Some(96),
         }
     }
 }

@@ -6,6 +6,28 @@ pub enum Gesture {
     Resize,
 }
 
+/// Map a new upright element from the displayed sheet back into print coordinates.
+pub fn insert_in_view(item: &mut Field, sheet: (u32, u32), turns: u8, offset: u32, shift: u32) {
+    let size = crate::core::editor_art(item, &Default::default(), "0001", 0)
+        .map(|(bounds, _)| bounds.footprint())
+        .unwrap_or((item.w, item.h));
+    let (w, h) = sheet;
+    let (sw, sh) = if turns % 2 == 0 { sheet } else { (h, w) };
+    let x = i64::from(offset.min(sw.saturating_sub(size.0)));
+    let y = i64::from(offset.min(sh.saturating_sub(size.1)));
+    let right = x + i64::from(size.0);
+    let bottom = y + i64::from(size.1);
+    let (px, py) = match turns {
+        1 => (y, i64::from(h) - right),
+        2 => (i64::from(w) - right, i64::from(h) - bottom),
+        3 => (i64::from(w) - bottom, x),
+        _ => (x, y),
+    };
+    item.x = px + i64::from(shift);
+    item.y = py;
+    item.rotation = u16::from((4 - turns) % 4) * 90;
+}
+
 /// Layer order in a template is back to front, matching the print renderer.
 pub fn move_layer(elements: &mut [Field], from: usize, to: usize, selected: usize) -> usize {
     let id = elements[selected].id;
@@ -61,7 +83,9 @@ pub fn transform(field: &Field, mode: Gesture, dx: i32, dy: i32) -> Field {
         }
         Gesture::Resize if field.kind == Kind::Image || field.kind.is_shape() => {
             next.w = adjust(field.w, dx, 1, width);
-            next.h = adjust(field.h, dy, 1, height);
+            if field.kind != Kind::Line {
+                next.h = adjust(field.h, dy, 1, height);
+            }
         }
         Gesture::Resize if field.kind != Kind::Text => {
             if let Some(unit) = field.module_size.filter(|unit| *unit > 0) {
@@ -117,6 +141,89 @@ mod tests {
             module_size: Some(4),
             font_family: None,
             font_size: None,
+        }
+    }
+
+    #[test]
+    fn upright_insert_preserves_the_displayed_anchor_at_all_four_turns() {
+        for turns in 0..4 {
+            let mut item = field(Kind::Rectangle);
+            item.w = 24;
+            item.h = 10;
+            insert_in_view(&mut item, (96, 240), turns, 8, 4);
+            let x = item.x - 4;
+            let y = item.y;
+            let (w, h) = item.footprint();
+            let display = match turns {
+                0 => (x, y),
+                1 => (240 - y - i64::from(h), x),
+                2 => (96 - x - i64::from(w), 240 - y - i64::from(h)),
+                _ => (y, 96 - x - i64::from(w)),
+            };
+            assert_eq!(display, (8, 8));
+            assert_eq!((item.rotation + u16::from(turns) * 90) % 360, 0);
+        }
+    }
+
+    #[test]
+    fn inserted_text_image_and_barcode_keep_upright_ink_after_template_roundtrip() {
+        use crate::core::{editor_art, Row, Template};
+        use base64::Engine;
+        for kind in [Kind::Image, Kind::Text, Kind::Barcode] {
+            let mut original = field(kind);
+            original.w = 16;
+            original.h = 8;
+            original.text = "AB".into();
+            original.module_size = Some(1);
+            if kind == Kind::Image {
+                original.picture=Some(serde_json::from_value(serde_json::json!({"width":2,"height":2,"gray":base64::engine::general_purpose::STANDARD.encode([0u8,255,0,0]),"threshold":128,"dither":false,"invert":false})).unwrap());
+            }
+            let row = Row::new();
+            let (art, svg) = editor_art(&original, &row, "", 0).unwrap();
+            let expected = crate::raster::ink_mask(&svg).unwrap();
+            for t in 0..4 {
+                let mut template = Template::default();
+                let mut item = original.clone();
+                insert_in_view(&mut item, template.media.canvas_size(), t, 4, 0);
+                template.elements.push(item);
+                let restored: Template =
+                    serde_json::from_slice(&serde_json::to_vec(&template).unwrap()).unwrap();
+                let (f, svg) = editor_art(&restored.elements[0], &row, "", 0).unwrap();
+                let pixels = crate::raster::ink_mask(&svg).unwrap();
+                let (w, h) = f.footprint();
+                for y in 0..h {
+                    for x in 0..w {
+                        let (sx, sy) = match t {
+                            1 => (h - 1 - y, x),
+                            2 => (w - 1 - x, h - 1 - y),
+                            3 => (y, w - 1 - x),
+                            _ => (x, y),
+                        };
+                        assert_eq!(
+                            pixels[(y * w + x) as usize],
+                            expected[(sy * art.w + sx) as usize],
+                            "{kind:?} view {t}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn diagonal_drag_changes_line_length_and_preserves_explicit_thickness() {
+        for rotation in [0, 90, 180, 270] {
+            let mut line = field(Kind::Line);
+            line.rotation = rotation;
+            line.w = 80;
+            line.h = 3;
+            let resized = transform(&line, Gesture::Resize, 41, 19);
+            assert_eq!(
+                (resized.w, resized.h),
+                (if line.swaps_axes() { 99 } else { 121 }, 3)
+            );
+            let moved = transform(&line, Gesture::Move, 41, 19);
+            assert_eq!((moved.w, moved.h), (80, 3));
         }
     }
 

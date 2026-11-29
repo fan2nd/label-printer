@@ -22,7 +22,11 @@ impl Model {
 
     pub fn supports(self, media: &Media) -> bool {
         match self {
-            Self::P0 => false,
+            Self::P0 => {
+                media.width_mm == 12
+                    && matches!(media.length_mm, 22 | 30)
+                    && media.canvas_size() == (crate::stock::dots_at(media.length_mm, 203), 96)
+            }
             Self::N1 => media.is_known_n1(),
             Self::P2 => media.supports_p2(),
         }
@@ -33,7 +37,7 @@ impl Model {
             return Err(format!("请为 {} 选择支持的标签规格。", self.name()));
         }
         match self {
-            Self::P0 => Err("P0 仅支持编辑和预览。".into()),
+            Self::P0 => raster::pack_rotated(svg, media, 96, 0, media.effective_cut()),
             Self::N1 => raster::packed_n1(svg, media),
             Self::P2 => raster::packed_p2(svg, media),
         }
@@ -60,7 +64,15 @@ impl Model {
         crate::service::ensure()?;
         for _ in 0..80 {
             if let Some(m) = crate::service::ready_id(self, use_usb, usb_port.as_deref())? {
-                return Ok(Self::client(m));
+                let mut d = Self::client(m);
+                if let Device::Client(c) = &mut d {
+                    c.transport = Some(if use_usb {
+                        crate::service::Transport::Usb
+                    } else {
+                        crate::service::Transport::Ble
+                    });
+                }
+                return Ok(d);
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
@@ -68,6 +80,7 @@ impl Model {
     }
     pub fn client(m: crate::service::db::Machine) -> Device {
         Device::Client(crate::service::Client {
+            transport: None,
             id: m.id.clone(),
             name: m.id,
         })
@@ -80,6 +93,7 @@ pub enum Device {
     Client(crate::service::Client),
     N1(printer::Printer),
     P2(p2::Printer),
+    P0(crate::p0::Printer),
     P2Usb(p2::usb::Printer),
 }
 
@@ -90,6 +104,7 @@ impl Device {
             Self::Recorder(_) => "测试设备",
             Self::Client(c) => &c.name,
             Self::N1(device) => device.name(),
+            Self::P0(p) => &p.name,
             Self::P2Usb(p) => p.name(),
             Self::P2(device) => device.name(),
         }
@@ -101,7 +116,7 @@ impl Device {
             Self::P2(printer) => printer.take_disconnect_monitor(),
             #[cfg(test)]
             Self::Recorder(_) => None,
-            Self::P2Usb(_) => None,
+            Self::P0(_) | Self::P2Usb(_) => None,
             Self::Client(c) => {
                 let id = c.id.clone();
                 Some(Box::pin(async move {
@@ -127,6 +142,7 @@ impl Device {
                 .and_then(|db| crate::service::db::machines(&db))
                 .is_ok_and(|v| v.iter().any(|m| m.id == c.id && m.online)),
             Self::N1(device) => device.is_connected().await,
+            Self::P0(p) => p.connected().await,
             Self::P2Usb(p) => p.connected(),
             Self::P2(device) => device.is_connected().await,
         }
@@ -151,7 +167,7 @@ impl Device {
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                 Ok(())
             }
-            Self::Client(_) => Err("队列作业缺少纸张规格".into()),
+            Self::P0(_) | Self::Client(_) => Err("队列作业缺少纸张规格".into()),
             Self::N1(device) => device.print_page(page).await,
             Self::P2Usb(p) => p.print_page(page, p2_density).await,
             Self::P2(device) => device.print_page(page, p2_density).await,
@@ -162,7 +178,7 @@ impl Device {
         match self {
             #[cfg(test)]
             Self::Recorder(_) => Ok(()),
-            Self::Client(_) => Ok(()),
+            Self::P0(_) | Self::Client(_) => Ok(()),
             Self::N1(device) => device.disconnect().await,
             Self::P2Usb(p) => {
                 p.disconnect();

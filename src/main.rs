@@ -12,6 +12,8 @@ mod core;
 mod device;
 mod editor;
 #[cfg(feature = "ble")]
+mod p0;
+#[cfg(feature = "ble")]
 mod p2;
 mod picture;
 #[cfg(any(feature = "desktop", test))]

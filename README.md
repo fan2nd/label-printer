@@ -61,7 +61,7 @@ target/release/label-printer preview n1 /tmp/resistor.png --saved '电阻料盒'
 
 ## 操作
 
-文字和序号可在「属性 → 字体」选用本机安装的字体。模板记录字体名称，另一台电脑缺少该字体时使用默认字形。
+默认标签字体为随应用分发的 Noto Sans Mono CJK SC，拉丁字符等宽，中文按双格排。画布初次打开时长边水平，旋转后插入元素按当前视角正放。文字和序号可在「属性 → 字体」选用本机安装的字体。模板记录字体名称，另一台电脑缺少该字体时使用默认字形。
 
 左侧元素列表从前层到后层排列，拖动一行或使用上移、下移可调整叠放顺序。顺序随模板保存，并用于预览和打印。
 
@@ -89,7 +89,7 @@ target/release/label-printer preview n1 /tmp/resistor.png --saved '电阻料盒'
 - N1 和 P2 蓝牙意外断开时会弹窗提示，并展开连接面板。批量打印会停止发送后续标签，并显示已确认或已发送的张数。
 - P2 可在顶栏设备按钮旁选择打印浓度（1～15，默认 1）。USB 和蓝牙共用该设置，命令行打印可用 `--density 10` 指定。
 - 「试打当前页」只打印预览中的一张。批量打印期间可点「停止后续打印」，正在发送的当前张会完成本次传输。N1 显示设备确认张数，P2 显示已发送张数，实际出纸需核对实物。
-- 发送前整批检查并生成点阵，逐张发送。失败后不会自动重发；按界面显示的进度核对实物再继续。浏览器版与桌面版字体栅格不同，打印中文建议系统安装相应字体（微软雅黑、苹方、Noto Sans CJK SC 等）。
+- 发送前整批检查并生成点阵，逐张发送。失败后不会自动重发；按界面显示的进度核对实物再继续。桌面端与 CLI 共用字库和点阵渲染。
 
 ## 从源码构建
 
@@ -111,7 +111,7 @@ cargo test --no-default-features --features ble --locked
 | 型号 | 可核查的实现或实机记录 | 本项目状态 |
 | --- | --- | --- |
 | 精臣 N1 | 本项目使用 Rust 实现 USB 串口和 BLE 通信、图像旋转和点阵发送。[USB 驱动](src/printer/usb.rs) · [第三方串口实现](https://github.com/MultiMote/niimbluelib/blob/main/src/client/serial_impl.ts) · [设备入口](src/device.rs) · [协议实现](src/printer.rs) · [点阵转换](src/raster.rs) · [第三方协议参考](https://www.npmjs.com/package/niimbot-web-bluetooth/v/2.6.0) · [许可声明](THIRD-PARTY-NIIMBOT.txt) | 已实现上位机驱动，待本项目实机验收。 |
-| 德佟 P0 | 已查阅的第三方项目分别记录了 P2 蓝牙打印和 DP27P USB 打印，本项目已完成 P0 USB 和 BLE 单张点阵试打。[P2 协议项目](https://github.com/IvanLi-CN/detonger) · [DP27P 驱动](https://github.com/sb-child/dz-print) | 12 × 30 mm 圆角纸 USB 与 BLE 试打均已获实物确认，12 × 22 mm 可编辑预览。正式打印中心接入待完成。 |
+| 德佟 P0 | 已查阅的第三方项目分别记录了 P2 蓝牙打印和 DP27P USB 打印，本项目已完成 P0 USB 和 BLE 单张点阵试打。[P2 协议项目](https://github.com/IvanLi-CN/detonger) · [DP27P 驱动](https://github.com/sb-child/dz-print) | 打印中心支持 12 × 30 mm、12 × 22 mm。12 × 30 mm 已核对 USB、BLE 正式队列的逐张回执。 |
 | 德佟 P1 / DT01 | 第三方实机抓包记录显示，打印使用经典蓝牙 RFCOMM 通道 1，BLE 可读取状态和计数器。其 Python 打印入口默认选择 `sdk-compact`，编码器会加载随附 SDK。可参考独立抓包记录和传输逻辑。[逆向记录](https://github.com/NicoSeg735/label-printer/blob/main/HISTORIAL_INVESTIGACION.md) · [传输源码](https://github.com/NicoSeg735/label-printer/blob/main/printer.py) | 仅作协议研究。无厂商 SDK 的完整编码与出纸链路待验证。 |
 | 德佟 P2 | 第三方 Rust 项目报告在 P2 上测试了 BLE 打印。协议编码与传输分包实现，公开入口有 `scan`、`connect` 和 `PrinterConnection::print_png`。[项目与测试型号](https://github.com/IvanLi-CN/detonger) · [Rust API](https://github.com/IvanLi-CN/detonger/blob/3ef5904738bb528e8145ab3b9eb71bafc542341f/crates/detonger-printer/src/lib.rs) · [帧格式与点阵编码](https://github.com/IvanLi-CN/detonger/blob/3ef5904738bb528e8145ab3b9eb71bafc542341f/docs/protocol.md) | 本项目依据公开协议独立实现 BLE 驱动，安装时无需上游库。除第三方记录的 49535343 系列外，实机还发现 FF00 服务下的 FF02 可写特征。该通道已用于实机标定试打。[本项目 P2 驱动](src/p2.rs) · [BLE 服务与特征说明](https://github.com/IvanLi-CN/detonger/blob/3ef5904738bb528e8145ab3b9eb71bafc542341f/docs/ble.md) |
 
@@ -145,6 +145,8 @@ USB 打印时将 `ble` 改为 `usb`。在普通打印命令中使用 `--profile 
 
 ## 多机打印中心与 MQTT
 
+编辑器内可直接试打当前页或批量打印。确认框按当前装纸匹配设备，多台时手选；需要换纸时，在换纸后点击「已换纸，打印」登记并入队。整批使用同一设备。
+
 打开桌面客户端或运行 `label-printer service run` 即开始扫描 USB 和蓝牙。打印中心列出在线和已登记的设备。点设备行可命名工位、登记**实际装入的纸型和纸材**，再点「设为编辑器目标」。N1 自动读取可识别的耗材编码。USB 与蓝牙对应同一物理机时共用队列，每张开始前优先使用 USB；身份有歧义时在设备详情选择另一接口并确认。关闭编辑器后，本机服务继续接单。
 
 在打印中心的「MQTT」填写已有服务器和实例名，或将配置保存为 JSON 后运行 `label-printer service broker broker.json`。例如：
@@ -169,4 +171,5 @@ USB 打印时将 `ble` 改为 `usb`。在普通打印命令中使用 `--profile 
 - 每个新任务使用新的 `job_id`。相同内容重发同一 UUID 返回现有状态，改过内容的重复 UUID 会收到冲突回执。回执包含状态及递增版本，可用版本去除重复回执。
 - 指定设备时填 `device`（打印中心设备 UUID，可由 `service devices` 查询）。同时给出纸型或纸材时会核对装纸。也可指定 `copies`、`barcode`、P2 的 `density` 或内嵌 `template` 模板对象与变量。模板使用 `sequence` 填充序号。默认允许换行和缩字，模板中只有勾选「自动排版时自适应」的元素会随排版调整。
 - 缺匹配设备时保持排队。单张放不下时挂起，可在任务详情修改本次内容、预览、继续。明确设置 `allow_split: true` 才允许拆张。断连时当前张结果不明，核对纸面后选择已出或补打。P2 的「已发送」表示数据已送出。
+- P0 作业可用 `"transport":"usb"` 或 `"transport":"ble"` 固定接口，省略时优先 USB。任务详情和 `service jobs` 显示本张实际链路与回执；MQTT 状态含 `page`、`actual_transport`、`page_id`、`received_page_id` 和 `receipt`。
 - 同一 JSON 可用 `label-printer service preview job.json page.png` 离线预览，使用 `--page 2` 预览拆分后的第二张。用 `service submit job.json` 入队，`service jobs` 查看进度，`service resume UUID printed` 或 `reprint` 处理结果不明的张。挂起任务支持 `retry`、`split`、`density=5`。

@@ -32,6 +32,10 @@ where
                 .iter()
                 .filter(|m| {
                     m.online
+                        && j.request.transport.is_none_or(|t| match t {
+                            Transport::Usb => m.usb,
+                            Transport::Ble => m.ble,
+                        })
                         && !m.ambiguous
                         && !active.contains(&m.id)
                         && j.machine.as_ref().is_none_or(|v| v == &m.id)
@@ -55,8 +59,9 @@ where
             let Some(m) = candidates.first() else {
                 continue;
             };
-            let key = db::preferred_endpoint(&c, &m.id)?;
-            let Some(device) = key.and_then(|k| devices.lock().unwrap().get(&k).cloned()) else {
+            let key = db::preferred_endpoint(&c, &m.id, j.request.transport)?;
+            let Some(key) = key else { continue };
+            let Some(device) = devices.lock().unwrap().get(&key).cloned() else {
                 continue;
             };
             if j.phase == "queued" {
@@ -108,7 +113,7 @@ where
             let model = m.model;
             let c = open()?;
             tasks.spawn_local(async move {
-                let result = send(c, &job, device, model).await;
+                let result = send(c, &job, device, model, &key).await;
                 (id, result)
             });
         }
@@ -120,6 +125,7 @@ async fn send(
     id: &str,
     device: std::sync::Arc<tokio::sync::Mutex<Device>>,
     model: Model,
+    key: &str,
 ) -> Result<()> {
     let (bytes, level): (Vec<u8>, u8) = c
         .query_row(
@@ -141,11 +147,112 @@ async fn send(
     if changed > 0 {
         return Ok(());
     }
-    match printer.print_page(&bytes,level).await{
-        Ok(())=>c.execute("update jobs set done=done+1,phase=case when done+1=total then 'finished' else 'ready' end,reason=? where id=?",params![if model==Model::N1{"设备已确认"}else{"已发送"},id]),
-        Err(e)=>c.execute("update jobs set phase='uncertain',reason=? where id=?",params![e,id]),
-    }.map_err(err)?;
+    if let Device::P0(p) = &mut *printer {
+        let page: usize = c
+            .query_row("select done+1 from jobs where id=?", [id], |r| r.get(0))
+            .map_err(err)?;
+        let token = u16::from_be_bytes(Uuid::new_v4().as_bytes()[..2].try_into().unwrap());
+        let link = if key.starts_with("ble:") {
+            "BLE"
+        } else {
+            "USB"
+        };
+        c.execute(
+            "insert into attempts(job,page,endpoint,link,token,status) values(?,?,?,?,?,'发送中')",
+            params![id, page, key, link, token],
+        )
+        .map_err(err)?;
+        let attempt = c.last_insert_rowid();
+        let result = send_p0(&c, attempt, p, &bytes, token).await;
+        let tx = c.unchecked_transaction().map_err(err)?;
+        match result {
+            Ok(()) => {
+                tx.execute(
+                    "update attempts set status='设备已确认',received=token where id=?",
+                    [attempt],
+                )
+                .map_err(err)?;
+                finish_page(&tx, id, "设备已确认")?;
+            }
+            Err(e) => {
+                tx.execute("update attempts set status=case when status='发送中' then '发送中断' else '已发送 · 待核对' end where id=?",[attempt]).map_err(err)?;
+                tx.execute(
+                    "update jobs set phase='uncertain',reason=? where id=?",
+                    params![e, id],
+                )
+                .map_err(err)?;
+            }
+        }
+        tx.commit().map_err(err)?;
+    } else {
+        match printer.print_page(&bytes, level).await {
+            Ok(()) => finish_page(
+                &c,
+                id,
+                if model == Model::N1 {
+                    "设备已确认"
+                } else {
+                    "已发送"
+                },
+            )?,
+            Err(e) => {
+                c.execute(
+                    "update jobs set phase='uncertain',reason=? where id=?",
+                    params![e, id],
+                )
+                .map_err(err)?;
+            }
+        }
+    }
     Ok(())
+}
+
+fn finish_page(c: &Connection, id: &str, reason: &str) -> Result<()> {
+    c.execute("update jobs set done=done+1,phase=case when done+1=total then 'finished' else 'ready' end,reason=? where id=?",params![reason,id]).map_err(err)?;
+    Ok(())
+}
+
+async fn send_p0(
+    c: &Connection,
+    attempt: i64,
+    p: &mut crate::p0::Printer,
+    data: &[u8],
+    mut token: u16,
+) -> Result<()> {
+    let previous = p.status().await?;
+    if !previous.idle() {
+        return Err("设备未就绪".into());
+    }
+    if previous.page == token {
+        token = token.wrapping_add(1);
+        c.execute(
+            "update attempts set token=? where id=?",
+            params![token, attempt],
+        )
+        .map_err(err)?;
+    }
+    p.send(data, token).await?;
+    c.execute(
+        "update attempts set status='已发送 · 等回执' where id=?",
+        [attempt],
+    )
+    .map_err(err)?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    while tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let receipt = p.status().await?;
+        let received = receipt.page;
+        if receipt.completes(token) {
+            return Ok(());
+        }
+        let status = if received == token {
+            "已发送 · 等回执"
+        } else {
+            "已发送 · 收到前张回执"
+        };
+        c.execute("update attempts set status=?1,received=?2 where id=?3 and (received is not ?2 or status<>?1)",params![status,received,attempt]).map_err(err)?;
+    }
+    Err("未收到本张完成回执，请核对出纸".into())
 }
 
 #[cfg(test)]

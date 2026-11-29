@@ -249,7 +249,8 @@ pub fn App() -> Element {
     };
     let mut connection = use_signal(|| None::<Connection>);
     let mut copies = use_signal(|| "1".to_owned());
-    let mut confirm_print = use_signal(|| None::<PrintScope>);
+    let mut manual = use_signal(|| None::<Arc<crate::service::manual::Draft>>);
+    let mut active_job = use_signal(|| None::<String>);
     let mut range_label = use_signal(|| None::<crate::raster::RangeLabel>);
     let mut p2_density = use_signal(|| crate::p2::DEFAULT_DENSITY);
     let quality_open = use_signal(|| false);
@@ -286,8 +287,6 @@ pub fn App() -> Element {
             Err(e) => notice.set((e, true)),
         }
     });
-    let mut overrides = use_signal(std::collections::BTreeMap::<usize, u8>::new);
-    let mut review_index = use_signal(|| 0usize);
     let mut printing = use_signal(|| false);
     let mut stop_requested = use_signal(|| false);
 
@@ -308,7 +307,10 @@ pub fn App() -> Element {
             }
 
             connection.set(None);
-            confirm_print.set(None);
+            range_label.set(None);
+            if manual.peek().is_some() || active_job.peek().is_some() {
+                return;
+            }
             device_panel.set(true);
             if *printing.peek() {
                 // The print task reports the loss together with its confirmed page count.
@@ -409,45 +411,6 @@ pub fn App() -> Element {
             Ok(p2_density())
         }
     });
-    let decisions = use_memo(move || {
-        if selected_model() != Model::P2 || p2_density() != 0 {
-            return Vec::new();
-        }
-        match confirm_print() {
-            Some(PrintScope::Current(_)) => vec![current_level()],
-            Some(PrintScope::Batch) => batch_rows
-                .read()
-                .as_ref()
-                .ok()
-                .and_then(|rows| {
-                    core::preflight(
-                        &template.read(),
-                        rows,
-                        count(),
-                        Sequence {
-                            start: start(),
-                            step: step(),
-                            pad: pad(),
-                        },
-                    )
-                    .ok()
-                })
-                .unwrap_or_default()
-                .iter()
-                .map(|svg| decision(svg))
-                .collect(),
-            _ => vec![],
-        }
-    });
-    let unresolved: Vec<_> = decisions
-        .read()
-        .iter()
-        .enumerate()
-        .filter_map(|(i, d)| d.as_ref().err().map(|e| (i, e.clone())))
-        .collect();
-    let all_chosen = unresolved
-        .iter()
-        .all(|(i, _)| overrides.read().contains_key(i));
     let validation = preview.read().as_ref().err().cloned();
     let invalid_page = validation.is_some();
     let is_busy = busy();
@@ -455,7 +418,9 @@ pub fn App() -> Element {
     let model = selected_model();
     let model_name = model.name();
     let supported_stock = model.supported_stock();
-    let delivery = if model != Model::P2 {
+    let delivery = if model == Model::P0 {
+        "已完成"
+    } else if model != Model::P2 {
         "打印机已确认"
     } else {
         "已发送"
@@ -476,7 +441,7 @@ pub fn App() -> Element {
     } = media.clone();
     let w = printable_length_dots.clamp(1, core::MAX_MEDIA_LENGTH_DOTS);
     let h = printable_width_dots.clamp(1, core::MAX_MEDIA_WIDTH_DOTS);
-    let turns = view_turns();
+    let turns = (u8::from(h > w) + view_turns()) % 4;
     let angle = u16::from(turns) * 90;
     let (view_w, view_h) = if turns % 2 == 1 { (h, w) } else { (w, h) };
     let view_ratio = f64::from(view_w) / f64::from(view_h);
@@ -581,10 +546,8 @@ pub fn App() -> Element {
     };
     let supported_media = model.supports(&media);
     let media_choices = use_memo(move || {
-        let model = selected_model();
         core::builtin_media()
             .iter()
-            .filter(|(m, _, _)| *m == model)
             .map(|(_, m, _)| m.clone())
             .chain(media_library.read().iter().cloned())
             .collect::<Vec<_>>()
@@ -608,6 +571,7 @@ pub fn App() -> Element {
         }
         bindings.write().clear();
         values.set(defaults);
+        view_turns.set(0);
         template.set(item);
         field.set(0);
         page.set(0);
@@ -626,7 +590,45 @@ pub fn App() -> Element {
     let total =
         PrintJob::new(PrintScope::Batch, label_count, copy_count).map_or(0, |job| job.len());
     let batch_valid = total > 0;
-    let can_print = !is_busy && linked && label_count > 0 && supported_media;
+    let can_print = !is_busy && !printing() && label_count > 0;
+    let mut open_manual = move |scope: PrintScope| {
+        let Some(job) = PrintJob::new(scope, label_count, copy_count) else {
+            return;
+        };
+        let records = match scope {
+            PrintScope::Current(_) => preview().map(|svg| vec![svg]),
+            PrintScope::Batch => {
+                batch_rows
+                    .read()
+                    .as_ref()
+                    .map_err(Clone::clone)
+                    .and_then(|rows| {
+                        core::preflight(
+                            &template.read(),
+                            rows,
+                            count(),
+                            Sequence {
+                                start: start(),
+                                step: step(),
+                                pad: pad(),
+                            },
+                        )
+                    })
+            }
+        };
+        match records {
+            Ok(records) => manual.set(Some(Arc::new(crate::service::manual::Draft {
+                media: template.peek().media.clone(),
+                title: template.peek().name.clone(),
+                records,
+                copies: job.copies,
+                proof: matches!(scope, PrintScope::Current(_)),
+                turns,
+            }))),
+            Err(e) => notice.set((e, true)),
+        }
+    };
+    let mut open_batch = open_manual;
     let mut start_drag = move |event: PointerEvent, index: usize, mode: Gesture| {
         use dioxus::html::input_data::MouseButton;
         event.stop_propagation();
@@ -689,10 +691,10 @@ pub fn App() -> Element {
                     on_target:move |m:crate::service::db::Machine|{
                         if device_key()!=m.id{quality_profile.set(None);p2_density.set(crate::p2::DEFAULT_DENSITY);}
                         selected_model.set(m.model);usb_mode.set(m.usb);device_key.set(m.id.clone());target_alias.set(m.alias.clone());
-                        if let Ok(stocks)=crate::service::media_list(){if let Some(s)=stocks.into_iter().find(|s|Some(s.id.to_string())==m.media){template.write().media=s;page.set(0)}}
+                        if let Ok(stocks)=crate::service::media_list(){if let Some(s)=stocks.into_iter().find(|s|Some(s.id.to_string())==m.media){if template.peek().media!=s{view_turns.set(0);}template.write().media=s;page.set(0)}}
                         connection.set(Some(Arc::new(Mutex::new(Model::client(m)))));device_panel.set(false);
                     },
-                    on_offline:move |model|{connection.set(None);device_key.set(String::new());selected_model.set(model);template.write().media=Media::for_model(model);page.set(0);device_panel.set(false)}
+                    on_offline:move |model|{connection.set(None);device_key.set(String::new());selected_model.set(model);view_turns.set(0);template.write().media=Media::for_model(model);page.set(0);device_panel.set(false)}
                 }
             }else if quality_open(){
                 crate::quality::panel::QualityPanel {media:media.clone(),device:device_key(),connection,active:quality_profile,open:quality_open,notice,busy,density:p2_density}
@@ -716,11 +718,11 @@ pub fn App() -> Element {
                         }, option {value:"0","按校准选档"} for level in 1..=15 { option {value:"{level}", "{level}"} } } }
                     }
                     if printing() {
-                        button { r#type:"button", disabled:stop_requested(), onclick:move |_| stop_requested.set(true),
+                        button { r#type:"button", disabled:stop_requested(), onclick:move |_| {if let Some(id)=active_job(){match crate::service::manual::stop(&id){Ok(())=>stop_requested.set(true),Err(e)=>notice.set((e,true))}}else{stop_requested.set(true)}},
                             if stop_requested() { "正在停止…" } else { "停止后续打印" }
                         }
                     } else {
-                        button { r#type:"button", class:"primary", disabled:!can_print || invalid_page || !batch_valid, onclick:move |_| {overrides.write().clear();review_index.set(0);confirm_print.set(Some(PrintScope::Batch))},
+                        button { r#type:"button", class:"primary", disabled:!can_print || invalid_page || !batch_valid, onclick:move |_| {open_batch(PrintScope::Batch)},
                             if batch_valid { "打印 {total} 张" } else { "批量打印" }
                         }
                     }
@@ -736,15 +738,14 @@ pub fn App() -> Element {
                                 for (kind,text,w,h,label,icon) in [(Kind::Text,"新文字",136,24,"文字","M3 5h13M9.5 5v14M14 11h7m-3.5 0v8"),(Kind::Qr,"N1",86,86,"二维码","M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h3v3h4v4h-7z"),(Kind::Barcode,"0001",190,40,"条形码","M3 4v16m3-16v16m4-16v16m2-16v16m4-16v16m4-16v16"),(Kind::Text,"{seq}",48,24,"序号","M7 3L5 21M16 3l-2 18M3 9h18M2 15h18"),(Kind::Line,"",80,2,"直线","M4 20L20 4"),(Kind::Rectangle,"",80,40,"矩形","M3 5h18v14H3z"),(Kind::Ellipse,"",48,48,"椭圆","M21 12a9 7 0 1 1-18 0 9 7 0 1 1 18 0z")] {
                                     button { r#type: "button", disabled: is_busy, onclick: move |_| {
                                         let m = template.read().media.clone();
-                                        let (across, down) = m.canvas_size();
+                                        let (across, down) = (view_w,view_h);
                                         let i = template.read().elements.len();
                                         if i >= core::MAX_FIELDS { notice.set((format!("每个模板最多放置 {} 个元素。", core::MAX_FIELDS), true)); return; }
                                         let w = w.min(across).max(1);
                                         let h = h.min(down).max(1);
                                         let offset = 4 + 8 * (i as u32 % 8);
-                                        let x = offset.min(across.saturating_sub(w));
-                                        let y = offset.min(down.saturating_sub(h));
-                                        template.write().elements.push(Field {adaptive:false, rotation:0,stroke_dots:1,filled:false,id:uuid::Uuid::new_v4(), picture:None, kind, text: text.into(), x:x.into(), y:y.into(), w, h, font_family:None,font_size:(kind == Kind::Text).then_some(22), module_size:matches!(kind, Kind::Barcode | Kind::Qr).then_some(2)});
+                                        let mut item=Field {adaptive:false, rotation:0,stroke_dots:1,filled:false,id:uuid::Uuid::new_v4(), picture:None, kind, text: text.into(), x:0, y:0, w, h, font_family:None,font_size:(kind == Kind::Text).then_some(22), module_size:matches!(kind, Kind::Barcode | Kind::Qr).then_some(2)};
+                                        editor::insert_in_view(&mut item,m.canvas_size(),turns,offset,model.preview_feed_shift(&m));template.write().elements.push(item);
                                         select_item(i);
                                     }, svg {view_box:"0 0 24 24","aria-hidden":"true",path { d:icon }} span {"{label}"} }
                                 }
@@ -758,8 +759,8 @@ pub fn App() -> Element {
                                     spawn(async move {
                                         if let Some(file)=rfd::AsyncFileDialog::new().add_filter("图片", &["png","jpg","jpeg","bmp"]).pick_file().await {
                                             let path=file.path().to_owned();
-                                            match tokio::task::spawn_blocking(move ||crate::picture::import(&path,&stock)).await {
-                                                Ok(Ok(item))=>{let index=template.read().elements.len(); template.write().elements.push(item); select_item(index);}
+                                            match tokio::task::spawn_blocking(move ||crate::picture::import(&path,(view_w,view_h))).await {
+                                                Ok(Ok(mut item))=>{let index=template.read().elements.len();editor::insert_in_view(&mut item,stock.canvas_size(),turns,4+8*(index as u32%8),model.preview_feed_shift(&stock));template.write().elements.push(item); select_item(index);}
                                                 Ok(Err(reason))=>notice.set((reason,true)),
                                                 Err(_)=>notice.set(("读取图片失败。".into(),true)),
                                             }
@@ -843,13 +844,13 @@ pub fn App() -> Element {
                         h2 { class:"document-title", "{save_name}" }
                         if model==Model::P2 && p2_density()==0 {span {class:"muted",title:current_level().err().unwrap_or_default(),match current_level(){Ok(l)=>rsx!{"本页浓度 {l}"},Err(_)=>rsx!{"本页需手选"}}}}
                         div { class:"actions",
-                            button { r#type:"button", title:"顺时针旋转编辑视图 90°", onclick:move |_| view_turns.set((turns + 1) % 4), "旋转视图 · {angle}°" }
-                        button{disabled:is_busy||model==Model::P0,onclick:move |_|{
+                            button { r#type:"button", title:"顺时针旋转编辑视图 90°", onclick:move |_| view_turns.set((view_turns() + 1) % 4), "旋转视图 · {angle}°" }
+                        button{disabled:is_busy,onclick:move |_|{
                             let t=template();let row=batch_rows.read().as_ref().ok().and_then(|v|v.get(current_page)).cloned().unwrap_or_default();
                             let seq=Sequence{start:start(),step:step(),pad:pad()}.at(current_page).unwrap_or_default();
-                            auto_preview.set(Some(crate::service::Request{job_id:uuid::Uuid::new_v4(),sequence:seq,device:device_key().parse().ok(),media:Some(t.media.id),material:String::new(),title:t.name.clone(),fields:row,qr:None,barcode:None,image:None,template:Some(t),allow_split:false,copies:1,density:(model==Model::P2 && p2_density()>0).then_some(p2_density()),raster:None}));
+                            auto_preview.set(Some(crate::service::Request{transport:None,job_id:uuid::Uuid::new_v4(),sequence:seq,device:device_key().parse().ok(),media:Some(t.media.id),material:String::new(),title:t.name.clone(),fields:row,qr:None,barcode:None,image:None,template:Some(t),allow_split:false,copies:1,density:(model==Model::P2 && p2_density()>0).then_some(p2_density()),raster:None}));
                         },"自动排版"}
-                        button { r#type:"button", disabled:!can_print || invalid_page, onclick:move |_| {overrides.write().clear();review_index.set(0);confirm_print.set(Some(PrintScope::Current(current_page)))}, "试打当前页" }
+                        button { r#type:"button", disabled:!can_print || invalid_page, onclick:move |_| {open_manual(PrintScope::Current(current_page))}, "试打当前页" }
                         }
                     }
                     div { class:"preview-layout",
@@ -901,7 +902,7 @@ pub fn App() -> Element {
                                                     edit_position(template,canvas_items,i,mode,dx,dy);
                                                 },
                                                 if field() == i && item.kind != Kind::Text {
-                                                    span { class:"resize-handle", onpointerdown:move |event| start_drag(event,i,Gesture::Resize), title:"拖动缩放", "aria-hidden":"true" }
+                                                    span { class:"resize-handle", onpointerdown:move |event| start_drag(event,i,Gesture::Resize), title:if item.kind==Kind::Line {"拖动调整长度"}else{"拖动缩放"},style:if item.kind!=Kind::Line {""}else if (item.rotation+angle)%180==0 {"cursor:ew-resize"}else{"cursor:ns-resize"}, "aria-hidden":"true" }
                                                 }
                                             }
                                         }
@@ -934,8 +935,8 @@ pub fn App() -> Element {
                             }
                         }
                     }
-                    if model == Model::P0 { p {class:"muted","P0 仅支持编辑和预览。"} } else if !supported_media {
-                        p { class: "muted", "当前规格仅可预览。{model_name} 支持 {supported_stock}。" }
+                    if linked && !supported_media {
+                        p { class: "muted", "当前机型 {model_name} 支持 {supported_stock}。打印时可另选设备。" }
                     }
                     if template.read().elements.is_empty() {
                         p { class:"muted", "从组件栏选择要插入的内容。" }
@@ -997,7 +998,7 @@ pub fn App() -> Element {
                                         edit_item(template,canvas_items,field(),|item| item.rotation = angle);
                                     }
                                 },
-                                    for angle in [0,90,180,270] { option { value:"{angle}", "{angle}°" } }
+                                    for angle in [0u16,90,180,270] { option { value:"{angle}",selected:object.rotation==angle, "{angle}°" } }
                                 } }
                                 if object.kind == Kind::Text {
                                     label { "字体", select { disabled:is_busy, value:object.font_family.as_deref().unwrap_or(""),
@@ -1005,11 +1006,11 @@ pub fn App() -> Element {
                                             let name=e.value();
                                             edit_item(template,canvas_items,field(),|item| item.font_family=(!name.is_empty()).then_some(name));
                                         },
-                                        option { value:"","默认字体" }
+                                        option { value:"",selected:object.font_family.is_none(),"标签等宽" }
                                         if let Some(missing)=object.font_family.as_ref().filter(|name| crate::raster::font_families().binary_search(name).is_err()) {
                                             option {value:"{missing}","{missing}（本机缺失）"}
                                         }
-                                        for name in crate::raster::font_families() {option {key:"{name}",value:"{name}","{name}"}}
+                                        for name in crate::raster::font_families() {option {key:"{name}",value:"{name}",selected:object.font_family.as_ref()==Some(name),"{name}"}}
                                     } }
                                     label { "字号 / 点", input { r#type:"number", min:"1", max:core::MAX_MEDIA_WIDTH_DOTS, disabled:is_busy,
                                         value:object.text_size(), oninput:move |e| {
@@ -1086,7 +1087,7 @@ pub fn App() -> Element {
                         label { "规格（纸宽 × 走纸长）", select { disabled: is_busy, value: "{media_selector}", onchange: move |e| {
                             if let Ok(i) = e.value().parse::<usize>() {
                                 if let Some(stock) = media_choices.read().get(i).cloned() {
-                                    template.write().media = stock;
+                                    view_turns.set(0);template.write().media = stock;
                                     page.set(0);
                                 }
                             }
@@ -1103,7 +1104,7 @@ pub fn App() -> Element {
                             if supported_media && (model == Model::N1 || (model == Model::P2 && (width_mm,length_mm,w,h)==(40,30,240,320))) {
                                 button { r#type:"button", disabled:is_busy, onclick:move |_| {
                                     match crate::raster::range_label(model, &template.read().media, usb_mode()) {
-                                        Ok(label) => { range_label.set(Some(label)); confirm_print.set(Some(PrintScope::Range)); }
+                                        Ok(label) => { range_label.set(Some(label)); }
                                         Err(reason) => notice.set((reason, true))
                                     }
                                 }, "标定四边范围" }
@@ -1114,8 +1115,8 @@ pub fn App() -> Element {
                     }
                     if inspector_tab()=="模板" {
                     section { class: "region", "aria-label":"模板库",
-                        for (stock_model, stock, _) in core::builtin_media() {
-                            if *stock_model == model && (model == Model::N1 || stock.id == media.id) && storage::presets().iter().any(|p| p.template.media.id == stock.id) {
+                        for (_, stock, _) in core::builtin_media() {
+                            if stock.id == media.id && storage::presets().iter().any(|p| p.template.media.id == stock.id) {
                                 span {class:"muted","{stock.name}"}
                                 div {class:"actions",for preset in storage::presets().iter().filter(|p| p.template.media.id == stock.id) {
                                     button {key:"{preset.template.id}",r#type:"button",disabled:is_busy,onclick:move |_| {
@@ -1166,13 +1167,13 @@ pub fn App() -> Element {
                             button { r#type: "button", disabled: is_busy, onclick: move |_| {
                                 let mut draft = template.read().duplicate();
                                 draft.name = storage::available_name(&format!("{} 副本", draft.name.trim()), &library.read());
-                                template.set(draft);
+                                view_turns.set(0);template.set(draft);
                                 notice.set(("正在编辑副本，保存后加入本机模板。".into(),false));
                             }, "复制为新模板" }
                             button { r#type: "button", disabled: is_busy, onclick: move |_| {
                                 let media = template.read().media.clone();
                                 let draft = Template {id:uuid::Uuid::new_v4(),name:storage::available_name("未命名模板", &library.read()), media, elements:Vec::new()};
-                                values.set(core::Row::new()); template.set(draft); field.set(0); page.set(0);
+                                view_turns.set(0);values.set(core::Row::new()); template.set(draft); field.set(0); page.set(0);
                                 notice.set(("已新建空白模板。".to_string(), false));
                             }, "新建空白" }
                             button { r#type:"button", disabled:is_busy, onclick:move |_| {
@@ -1356,117 +1357,43 @@ pub fn App() -> Element {
                     }
                 }
             }
-            if let Some(scope) = confirm_print() {
-                    dialog { id:"print-dialog", class:"dialog native-dialog", "aria-labelledby":"print-title",
-                        onmounted:move |_| { let _=document::eval("const d=document.getElementById('print-dialog'); d.addEventListener('cancel', e=>{e.preventDefault();document.getElementById('cancel-print').click()}); d.showModal(); d.querySelector('button').focus()"); },
-                        h2 { id:"print-title", if scope == PrintScope::Range { "{model_name} 四边范围标定" } else if matches!(scope, PrintScope::Current(_)) { "试打第 {number} 条？" } else { "打印 {total} 张标签？" } }
-                        if scope == PrintScope::Range {
-                            if let Some(label) = range_label.read().as_ref() {
-                                div { class:"range-preview", img { src:"{label.preview}", alt:"先出纸边朝上的四边标定点阵" } }
+            if let Some(draft)=manual(){
+                crate::service::manual::Confirm{draft,editor_target:device_key(),initial_density:p2_density(),on_close:move |_|manual.set(None),on_submit:move |id:String|{
+                    manual.set(None);active_job.set(Some(id.clone()));printing.set(true);stop_requested.set(false);
+                    notice.set(("已加入打印中心队列".into(),false));
+                    spawn(async move{
+                        loop{
+                            let state=crate::service::manual::progress(&id);
+                            match state{
+                                Ok((phase,done,total,reason)) if matches!(phase.as_str(),"ready"|"sending")=>notice.set((format!("已完成 {done}/{total} 张　{reason}"),false)),
+                                Ok((phase,done,total,reason))=>{notice.set((format!("已完成 {done}/{total} 张　{reason}"),phase=="uncertain"||phase=="held"));break;}
+                                Err(e)=>{notice.set((e,true));break;}
                             }
-                            p { "箭头朝上读。T 是先出纸边，B 是最后出纸边，L、R 分别是纸面左、右边。" }
-                            p { "从每边向内数，每阶 1 点，每个长刻度 8 点（约 1 mm）。最外侧可见台阶的点数就是该边缺失的点数。" }
-                            if model == Model::P2 { p { "40 × 30 mm 标签居中装纸。实线标出纸边，虚线距边 1 mm。" } }
-                        } else {
-                        p { if matches!(scope, PrintScope::Current(_)) { "仅打印当前预览的 1 张。" } else { "{label_count} 条记录，每条连续打印 {copy_count} 份。" } }
-                        if model == Model::P2 {
-                            p { "请将 {width_mm} × {length_mm} mm 间隙标签居中装入。发送后请核对实际出纸。" }
-                        } else {
-                            p { "请确认 {model_name} 已装好 {width_mm} × {length_mm} mm 标签及对应耗材。" }
+                            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
                         }
-                        }
-                        if !unresolved.is_empty(){
-                            {let pos=review_index().min(unresolved.len()-1);
-                            let (idx,reason)=unresolved[pos].clone();
-                            let indices=unresolved.iter().map(|(i,_)|*i).collect::<Vec<_>>();
-                            let shown=if let PrintScope::Current(n)=scope{n+1}else{idx+1};
-                            rsx!{div{class:"quality-conflict",
-                               p{"自动 {decisions.read().len()-unresolved.len()} 页 · 待选 {unresolved.len()} 页"}
-                               p{"第 {shown} 页：{reason}"}
-                               label{"本次浓度" select{value:overrides.read().get(&idx).copied().unwrap_or(0).to_string(),onchange:move|e|if let Ok(l)=e.value().parse::<u8>(){if l>0{overrides.write().insert(idx,l);}else{overrides.write().remove(&idx);}},option{value:"0","请选择"}for l in 1..=15{option{value:"{l}","{l}"}}}}
-                               div{class:"actions",button{disabled:pos==0,onclick:move |_|review_index.set(pos-1),"上一项"}button{disabled:pos+1>=unresolved.len(),onclick:move |_|review_index.set(pos+1),"下一项"}
-                               button{disabled:!overrides.read().contains_key(&idx),onclick:move |_|{let l=overrides.peek().get(&idx).copied();if let Some(l)=l{for i in &indices{overrides.write().insert(*i,l);}}},"应用到全部待选页"}}
-                            }}}
-                        }
-                        div { class: "actions",
-                            button { id:"cancel-print", r#type: "button", onclick: move |_| confirm_print.set(None), "取消" }
-                            button { r#type: "button", class: "primary", disabled:!linked||!all_chosen, onclick: move |_| {
-                                let page_levels: Vec<u8> = decisions.peek().iter().enumerate().filter_map(|(i,d)|d.as_ref().ok().copied().or_else(||overrides.peek().get(&i).copied())).collect();
-                                confirm_print.set(None);
-                                if busy() || !supported_media { return; }
-                                let Some(plan) = PrintJob::new(scope, label_count, copy_count) else { return; };
-                                let repeat = plan.copies;
-                                let density = p2_density().max(1);
-                                let job = match scope {
-                                    PrintScope::Range => Ok(Vec::new()),
-                                    PrintScope::Current(_) => preview().map(|svg| vec![svg]),
-                                    PrintScope::Batch => batch_rows.read().as_ref().map_err(Clone::clone).and_then(|rows| {
-                                        core::preflight(&template.read(), rows, count(), Sequence { start:start(), step:step(), pad:pad() })
-                                    }),
-                                };
-                                let items = match job {
-                                    Ok(items) => items,
-                                    Err(reason) => { notice.set((reason, true)); return; }
-                                };
-                                let printer = connection.read().clone();
-                                if let Some(printer) = printer {
-                                    busy.set(true);
-                                    let stock = template.read().media.clone();
-                                    let calibration = if scope == PrintScope::Range { range_label.write().take() } else { None };
-                                    printing.set(true);
-                                    stop_requested.set(false);
-                                    notice.set(("正在准备打印图像…".into(), false));
-                                    spawn(async move {
-                                        let raster_stock=stock.clone();let pages = tokio::task::spawn_blocking(move || {
-                                            if let Some(label) = calibration { return Ok(vec![label.page]); }
-                                            items.iter().map(|svg| model.rasterize(svg, &raster_stock)).collect::<Result<Vec<_>,_>>()
-                                        }).await;
-                                        match pages {
-                                            Ok(Ok(pages)) => {
-                                                let mut printer=printer.lock().await;
-                                                if connection.peek().is_none() || !printer.is_connected().await {
-                                                    connection.set(None);
-                                                    notice.set(("打印尚未开始，请重新连接打印机。".into(),true));
-                                                } else {
-                                                    let total=pages.len() * repeat;
-                                                    let mut completed=0;
-                                                    let mut failure = None;
-                                                    for (index,buf) in pages.iter().enumerate().flat_map(|entry| std::iter::repeat_n(entry, repeat)) {
-                                                        let density=page_levels.get(index).copied().unwrap_or(density);
-                                                        if stop_requested() { break; }
-                                                        notice.set((format!("正在打印第 {} / {} 张…",completed+1,total),false));
-                                                        match printer.print_stock(buf, density,&stock).await {
-                                                            Ok(())=>completed+=1,
-                                                            Err(reason)=>{ failure=Some(reason); break; }
-                                                        }
-                                                    }
-                                                    if completed==total {
-                                                        notice.set((format!("{delivery} {total} 张，请核对实际出纸。"),false));
-                                                    } else if let Some(reason) = failure {
-                                                        if connection.peek().is_some() && !printer.is_connected().await { connection.set(None); }
-                                                        notice.set((format!("{reason} {delivery} {completed}/{total} 张，出纸情况请核对实物后再继续。"),true));
-                                                    } else {
-                                                        notice.set((format!("已停止，{delivery} {completed}/{total} 张。"),false));
-                                                    }
-                                                }
-                                            }
-                                            Ok(Err(e))=>notice.set((e,true)),
-                                            Err(_)=>notice.set(("打印图像生成失败；没有发送标签。".into(),true)),
-                                        }
-                                        if connection.peek().is_none() {
-                                            device_panel.set(true);
-                                            if !usb_mode() {
-                                                let detail = notice.peek().0.clone();
-                                                notice.set((format!("{model_name} 蓝牙连接已断开。{detail}"), true));
-                                            }
-                                        }
-                                        printing.set(false);
-                                        busy.set(false);
-                                    });
-                                }
-                            }, if scope == PrintScope::Range && !linked { "请先连接 {model_name}" } else { "开始打印" } }
-                        }
-                    }
+                        active_job.set(None);printing.set(false);
+                    });
+                }}
+            }
+            if let Some(label)=range_label(){
+                dialog {id:"print-dialog",class:"dialog native-dialog","aria-label":"四边范围标定",
+                    onmounted:move |_|{let _=document::eval("document.getElementById('print-dialog').showModal()");},
+                    oncancel:move |_|range_label.set(None),
+                    h2{"{model_name} 四边范围标定"}
+                    div{class:"range-preview",img{src:"{label.preview}",alt:"先出纸边朝上的四边标定点阵"}}
+                    p{"箭头朝上读。T 是先出纸边，B 是最后出纸边，L、R 分别是纸面左、右边。每阶 1 点，每个长刻度 8 点。"}
+                    if model==Model::P2{p{"40 × 30 mm 标签居中装纸。实线标出纸边，虚线距边 1 mm。"}}
+                    div{class:"actions",button{onclick:move |_|range_label.set(None),"取消"}button{class:"primary",disabled:!linked||is_busy,onclick:move |_|{
+                        let Some(session)=connection() else{return};let Some(label)=range_label.write().take() else{return};
+                        let stock=template.peek().media.clone();let level=p2_density().max(1);busy.set(true);
+                        spawn(async move{
+                            match session.lock().await.print_stock(&label.page,level,&stock).await{
+                                Ok(())=>notice.set((format!("{delivery} 1 张"),false)),Err(e)=>notice.set((e,true))
+                            }
+                            busy.set(false);
+                        });
+                    },"打印标定页"}}
+                }
             }
         }
     }

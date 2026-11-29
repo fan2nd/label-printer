@@ -67,7 +67,7 @@ fn bitmap_messages(pixels: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     Ok(messages)
 }
 
-fn ink_command(row: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn ink_command(row: &[u8]) -> Option<Vec<u8>> {
     let first = row.iter().position(|&b| b != 0)?;
     let last = row.iter().rposition(|&b| b != 0).unwrap();
     let ink = &row[first..=last];

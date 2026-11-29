@@ -7,17 +7,19 @@ pub fn open() -> Result<Connection> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
+        // Closing an independently opened descriptor can release SQLite's POSIX locks.
+        match std::fs::OpenOptions::new()
+            .create_new(true)
             .write(true)
             .mode(0o600)
             .open(&path)
-            .map_err(err)?;
-        if f.metadata().map_err(err)?.permissions().mode() & 0o077 != 0 {
-            f.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(err)?;
+        {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(err(e)),
+        }
+        if std::fs::metadata(&path).map_err(err)?.permissions().mode() & 0o077 != 0 {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(err)?;
         }
     }
     let c = Connection::open(path).map_err(err)?;
@@ -32,10 +34,20 @@ pub fn init(c: &Connection) -> Result<()> {
     create table if not exists endpoints(key text primary key, machine text not null, usb integer not null, online integer not null, identity text);
     create table if not exists jobs(id text primary key, request text not null, original text not null, source text not null default 'CLI', phase text not null default 'queued', reason text not null default '', machine text, done integer not null default 0,total integer not null default 0,planned_media text,planned_material text,version integer not null default 0);
     create table if not exists pages(job text,n integer,pixels blob,level integer, preview text,primary key(job,n));
+    create table if not exists attempts(id integer primary key,job text not null,page integer not null,endpoint text not null,link text not null,token integer not null,status text not null,received integer);
+    create index if not exists page_attempts on attempts(job,page,id);
     create table if not exists config(key text primary key,value text not null);
     create table if not exists events(seq integer primary key,job text not null,payload text not null);
     create trigger if not exists created after insert on jobs begin insert into events(job,payload) values(new.id,json_object('job_id',new.id,'state',new.phase,'version',0)); end;
     create trigger if not exists updated after update of phase,reason,machine,done,total on jobs begin update jobs set version=old.version+1 where id=new.id;insert into events(job,payload) values(new.id,json_object('job_id',new.id,'state',new.phase,'reason',new.reason,'device',new.machine,'completed',new.done,'total',new.total,'version',old.version+1));end;").map_err(err)?;
+    c.execute_batch("create trigger if not exists event_receipt after insert on events
+        when json_extract(new.payload,'$.state') is not null and json_extract(new.payload,'$.attempt') is null and exists(select 1 from attempts where job=new.job)
+        begin update events set payload=(select json_set(new.payload,'$.page',a.page,'$.attempt',a.id,'$.requested_transport',coalesce(json_extract(j.request,'$.transport'),'auto'),'$.actual_transport',lower(a.link),'$.page_id',a.token,'$.received_page_id',a.received,'$.receipt',a.status) from attempts a join jobs j on j.id=a.job where a.job=new.job order by a.id desc limit 1) where seq=new.seq;end;").map_err(err)?;
+    for (trigger, change) in [("attempt_started", "insert"), ("attempt_changed", "update")] {
+        c.execute_batch(&format!("create trigger if not exists {trigger} after {change} on attempts begin
+        update jobs set version=version+1 where id=new.job;
+        insert into events(job,payload) select id,json_object('job_id',id,'version',version,'state',phase,'page',new.page,'attempt',new.id,'requested_transport',coalesce(json_extract(request,'$.transport'),'auto'),'actual_transport',lower(new.link),'page_id',new.token,'received_page_id',new.received,'receipt',new.status) from jobs where id=new.job; end;")).map_err(err)?;
+    }
     for (key, ty) in [
         ("planned_media", "text"),
         ("planned_material", "text"),
@@ -69,6 +81,16 @@ pub fn submit_from(c: &mut Connection, r: &Request, source: &str) -> Result<Stri
     let tx = c
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(err)?;
+    let phase = insert_request(&tx, r, source, &value)?;
+    tx.commit().map_err(err)?;
+    Ok(phase)
+}
+pub(super) fn insert_request(
+    tx: &Connection,
+    r: &Request,
+    source: &str,
+    value: &str,
+) -> Result<String> {
     let id = r.job_id.to_string();
     if let Some((old, state)) = tx
         .query_row("select original,phase from jobs where id=?", [&id], |r| {
@@ -87,7 +109,6 @@ pub fn submit_from(c: &mut Connection, r: &Request, source: &str) -> Result<Stri
         params![id, value, source],
     )
     .map_err(err)?;
-    tx.commit().map_err(err)?;
     Ok("queued".into())
 }
 #[derive(Clone, PartialEq, Debug)]
@@ -99,17 +120,21 @@ pub struct Machine {
     pub material: String,
     pub online: bool,
     pub usb: bool,
+    pub ble: bool,
     pub ambiguous: bool,
 }
 pub fn machines(c: &Connection) -> Result<Vec<Machine>> {
     let mut s=c.prepare("select m.id,model,alias,media,material,max(e.online),max(e.online*e.usb),
-    exists(select 1 from endpoints a join endpoints b on a.usb<>b.usb join machines mb on mb.id=b.machine where a.machine=m.id and mb.model=m.model and mb.id<>m.id and a.online and b.online and not exists(select 1 from separate where separate.a=min(m.id,mb.id) and separate.b=max(m.id,mb.id)) and (a.identity is null or b.identity is null or a.identity=b.identity)) from machines m join endpoints e on e.machine=m.id group by m.id order by alias,m.id").map_err(err)?;
+    exists(select 1 from endpoints a join endpoints b on a.usb<>b.usb join machines mb on mb.id=b.machine where a.machine=m.id and mb.model=m.model and mb.id<>m.id and a.online and b.online and not exists(select 1 from separate where separate.a=min(m.id,mb.id) and separate.b=max(m.id,mb.id)) and (a.identity is null or b.identity is null or a.identity=b.identity)) ,max(e.online*(1-e.usb)) from machines m join endpoints e on e.machine=m.id group by m.id order by alias,m.id").map_err(err)?;
     let rows = s
         .query_map([], |r| {
             Ok(Machine {
                 id: r.get(0)?,
+                ble: r.get(8)?,
                 model: if r.get::<_, String>(1)? == "N1" {
                     Model::N1
+                } else if r.get::<_, String>(1)? == "P0" {
+                    Model::P0
                 } else {
                     Model::P2
                 },
@@ -208,8 +233,34 @@ pub fn separate(c: &Connection, a: &str, b: &str) -> Result<()> {
     c.execute("insert or ignore into separate select min(?1,?2),max(?1,?2) where exists(select 1 from machines where id=?1) and exists(select 1 from machines where id=?2)",[a,b]).map_err(err)?;
     Ok(())
 }
+#[derive(Clone, PartialEq, Debug)]
+pub struct Attempt {
+    pub page: usize,
+    pub link: String,
+    pub status: String,
+    pub token: u16,
+    pub received: Option<u16>,
+}
+fn attempts(c: &Connection, id: &str) -> Result<Vec<Attempt>> {
+    let mut q = c
+        .prepare("select page,link,status,token,received from attempts where job=? order by id")
+        .map_err(err)?;
+    let rows = q
+        .query_map([id], |r| {
+            Ok(Attempt {
+                page: r.get(0)?,
+                link: r.get(1)?,
+                status: r.get(2)?,
+                token: r.get(3)?,
+                received: r.get(4)?,
+            })
+        })
+        .map_err(err)?;
+    rows.collect::<rusqlite::Result<_>>().map_err(err)
+}
 #[derive(Clone, PartialEq)]
 pub struct Job {
+    pub attempts: Vec<Attempt>,
     pub source: String,
     pub id: String,
     pub phase: String,
@@ -229,7 +280,9 @@ pub fn list_jobs(c: &Connection, runnable: bool) -> Result<Vec<Job>> {
     let mut result = Vec::new();
     let mut rows = s.query([runnable]).map_err(err)?;
     while let Some(r) = rows.next().map_err(err)? {
+        let id: String = r.get(0).map_err(err)?;
         result.push(Job {
+            attempts: if runnable { vec![] } else { attempts(c, &id)? },
             id: r.get(0).map_err(err)?,
             phase: r.get(1).map_err(err)?,
             reason: r.get(2).map_err(err)?,
@@ -243,6 +296,14 @@ pub fn list_jobs(c: &Connection, runnable: bool) -> Result<Vec<Job>> {
     Ok(result)
 }
 pub fn resume(c: &mut Connection, id: &str, action: &str) -> Result<()> {
+    resume_page(c, id, action, None)
+}
+pub fn resume_page(
+    c: &mut Connection,
+    id: &str,
+    action: &str,
+    expected_page: Option<usize>,
+) -> Result<()> {
     let tx = c
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(err)?;
@@ -251,7 +312,16 @@ pub fn resume(c: &mut Connection, id: &str, action: &str) -> Result<()> {
             Ok((r.get(0)?, r.get(1)?))
         })
         .map_err(err)?;
+    if let Some(expected) = expected_page {
+        let page: usize = tx
+            .query_row("select done+1 from jobs where id=?", [id], |r| r.get(0))
+            .map_err(err)?;
+        if page != expected {
+            return Err("当前张已改变，请刷新。".into());
+        }
+    }
     if phase == "uncertain" && matches!(action, "printed" | "reprint") {
+        tx.execute("update attempts set status=? where id=(select max(id) from attempts where job=? and page=(select done+1 from jobs where id=?2))",params![if action=="printed"{"人工已核对"}else{"已安排补打"},id]).map_err(err)?;
         tx.execute("update jobs set done=done+?1,phase=case when done+?1=total then 'finished' else 'ready' end,reason='' where id=?2",params![usize::from(action=="printed"),id]).map_err(err)?;
     } else if phase == "held" {
         let mut r: Request = serde_json::from_str(&raw).map_err(err)?;
@@ -287,6 +357,61 @@ mod tests {
         c
     }
     #[test]
+    fn p0_uses_one_machine_and_waits_for_the_requested_endpoint() {
+        let mut c = db();
+        let id = register(&mut c, "hid:p0", true, Model::P0, "P0-A", Some("A")).unwrap();
+        assert_eq!(
+            id,
+            register(&mut c, "ble:p0", false, Model::P0, "P0-A", Some("A")).unwrap()
+        );
+        let m = machines(&c).unwrap().pop().unwrap();
+        assert!(m.model == Model::P0 && m.usb && m.ble && !m.ambiguous);
+        assert_eq!(
+            preferred_endpoint(&c, &id, None).unwrap().as_deref(),
+            Some("hid:p0")
+        );
+        assert_eq!(
+            preferred_endpoint(&c, &id, Some(Transport::Ble))
+                .unwrap()
+                .as_deref(),
+            Some("ble:p0")
+        );
+        c.execute("update endpoints set online=0 where key='ble:p0'", [])
+            .unwrap();
+        assert!(preferred_endpoint(&c, &id, Some(Transport::Ble))
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn stale_receipt_survives_manual_resolution_and_final_mqtt_status() {
+        let mut c = db();
+        let request:Request=serde_json::from_value(serde_json::json!({"job_id":Uuid::new_v4(),"device":Uuid::new_v4(),"transport":"ble","title":"ble"})).unwrap();
+        submit(&mut c, &request).unwrap();
+        let id = request.job_id.to_string();
+        c.execute(
+            "update jobs set total=1,phase='uncertain' where id=?",
+            [&id],
+        )
+        .unwrap();
+        c.execute("insert into attempts(job,page,endpoint,link,token,status,received) values(?,1,'ble:a','BLE',2,'已发送 · 待核对',1)",[&id]).unwrap();
+        assert!(resume_page(&mut c, &id, "printed", Some(2)).is_err());
+        resume_page(&mut c, &id, "printed", Some(1)).unwrap();
+        let payload: String = c
+            .query_row(
+                "select payload from events order by seq desc limit 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let e: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(e["receipt"], "人工已核对");
+        assert_eq!(e["page_id"], 2);
+        assert_eq!(e["received_page_id"], 1);
+        assert_eq!(e["state"], "finished");
+        assert_eq!(e["actual_transport"], "ble");
+    }
+    #[test]
     fn same_printer_uses_one_queue_and_prefers_usb() {
         let mut c = db();
         let a = register(&mut c, "ble:p2a", false, Model::P2, "P2-A", Some("A")).unwrap();
@@ -298,13 +423,13 @@ mod tests {
         );
         assert_eq!(machines(&c).unwrap().len(), 2);
         assert_eq!(
-            preferred_endpoint(&c, &a).unwrap().as_deref(),
+            preferred_endpoint(&c, &a, None).unwrap().as_deref(),
             Some("hid:01")
         );
         c.execute("update endpoints set online=0 where key='hid:01'", [])
             .unwrap();
         assert_eq!(
-            preferred_endpoint(&c, &a).unwrap().as_deref(),
+            preferred_endpoint(&c, &a, None).unwrap().as_deref(),
             Some("ble:p2a")
         );
     }
@@ -327,7 +452,7 @@ mod tests {
         );
         resolve(&mut c, &a, Some(&d)).unwrap();
         assert_eq!(
-            preferred_endpoint(&c, &a).unwrap().as_deref(),
+            preferred_endpoint(&c, &a, None).unwrap().as_deref(),
             Some("hid:d")
         );
         assert_eq!(machines(&c).unwrap().len(), 2);
@@ -356,12 +481,16 @@ mod tests {
     }
 }
 pub fn recover(c: &Connection) -> Result<()> {
-    c.execute_batch("update endpoints set online=0; update jobs set phase='uncertain',reason='服务重新启动，请核对当前张。' where phase='sending';").map_err(err)
+    c.execute_batch("update endpoints set online=0; update attempts set status=case when status='发送中' then '发送中断' else '已发送 · 待核对' end where status in ('发送中','已发送 · 等回执','已发送 · 收到前张回执'); update jobs set phase='uncertain',reason='服务重新启动，请核对当前张。' where phase='sending';").map_err(err)
 }
-pub fn preferred_endpoint(c: &Connection, id: &str) -> Result<Option<String>> {
+pub fn preferred_endpoint(
+    c: &Connection,
+    id: &str,
+    transport: Option<Transport>,
+) -> Result<Option<String>> {
     c.query_row(
-        "select key from endpoints where machine=? and online order by usb desc,key limit 1",
-        [id],
+        "select key from endpoints where machine=?1 and online and (?2 is null or usb=?2) order by usb desc,key limit 1",
+        params![id,transport.map(|t|t==Transport::Usb)],
         |r| r.get(0),
     )
     .optional()

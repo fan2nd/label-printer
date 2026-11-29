@@ -26,7 +26,7 @@ pub fn QualityPanel(
             device: device.clone(),
             media: media.clone(),
             material: String::new(),
-            font: "sans-serif".into(),
+            font: crate::raster::LABEL_FONT.into(),
             scores: Default::default(),
         })
     });
@@ -162,7 +162,7 @@ pub fn QualityPanel(
             label {"纸材名称" input{disabled:busy(),value:"{p.material}",oninput:move|e|draft.write().material=e.value()}}
             label {"样张字体" select{disabled:busy(),value:"{p.font}",onchange:move|e|{
                 let mut p=draft.write();p.font=e.value();for row in p.scores.values_mut(){for key in &ITEMS[5..9]{row.remove(*key);}}
-            },option{value:"sans-serif","编辑器默认"}for f in crate::raster::font_families(){option{value:"{f}","{f}"}}}}
+            },option{value:crate::raster::LABEL_FONT,"标签等宽"}option{value:"sans-serif","系统无衬线"}for f in crate::raster::font_families().iter().filter(|f|f.as_str()!=crate::raster::LABEL_FONT){option{value:"{f}","{f}"}}}}
           }
         }
         div {class:"actions",for l in LEVELS {button {disabled:busy(),"aria-pressed":level()==l,onclick:move |_|level.set(l),"D{l}"}}}

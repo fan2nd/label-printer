@@ -171,7 +171,7 @@ impl Content {
             }
             _ => return Err("请选择 --text、--template 或 --saved 作为唯一内容来源。".into()),
         };
-        if model != Model::P0 && !model.supports(&template.media) {
+        if !model.supports(&template.media) {
             return Err("模板的标签规格与机型不匹配。".into());
         }
         let svg = core::render_svg(&template, &row, seq.as_deref().unwrap_or("0001"))?;
@@ -240,16 +240,13 @@ pub fn run() -> Result<(), String> {
             content,
         } => {
             let (svg, media) = content.render(model)?;
-            if model == Model::P0 {
-                return Err("P0 仅支持编辑和预览。".into());
-            }
             if (density.is_some() || profile.is_some()) && model != Model::P2 {
                 return Err("--density 仅适用于 P2。".into());
             }
             match (model, transport, port.is_some()) {
                 (Model::N1, Transport::Usb, true)
-                | (Model::P2, Transport::Usb, false)
-                | (Model::N1 | Model::P2, Transport::Ble, false) => (),
+                | (Model::P0 | Model::P2, Transport::Usb, false)
+                | (Model::P0 | Model::N1 | Model::P2, Transport::Ble, false) => (),
                 _ => return Err("机型、连接方式和端口组合不匹配，请查看 --help。".into()),
             }
             let page = model.rasterize(&svg, &media)?;

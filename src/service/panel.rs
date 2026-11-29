@@ -14,6 +14,17 @@ fn phase(j: &Job) -> &str {
         _ => "等待",
     }
 }
+fn page_status(job: &Job, page: usize) -> String {
+    if let Some(a) = job.attempts.iter().rev().find(|a| a.page == page) {
+        return format!("{} · {}", a.link, a.status);
+    }
+    if job.phase == "queued" {
+        if let Some(t) = job.request.transport {
+            return format!("— · 等待 {} 或装纸", t.label());
+        }
+    }
+    format!("— · {}", phase(job))
+}
 #[component]
 pub fn Center(
     mut open: Signal<bool>,
@@ -133,7 +144,7 @@ pub fn Center(
                 if list.is_empty(){p{"正在查找 USB 和蓝牙标签机…"}}
                 for machine in list.iter().skip(pos*limit).take(limit).cloned(){
                     {let label=stocks.iter().find(|s|Some(s.id.to_string())==machine.media).map(|s|format!("{} × {} mm",s.width_mm,s.length_mm)).unwrap_or_else(||"待登记".into());
-                    let status=if machine.ambiguous{"待确认身份"}else if !machine.online{"离线"}else if machine.usb{"USB"}else{"蓝牙"};
+                    let status=if machine.ambiguous{"待确认身份"}else if !machine.online{"离线"}else if machine.usb && machine.ble{"USB、BLE 在线"}else if machine.usb{"USB 在线"}else{"BLE 在线"};
                     let queued=all_jobs.iter().filter(|j|j.phase!="finished"&&(j.machine.as_deref()==Some(&machine.id)||j.request.device.is_some_and(|d|d.to_string()==machine.id))).count();
                     rsx!{button{class:"fleet-row",onclick:move |_|{stock.set(machine.media.clone().unwrap_or_default());material.set(machine.material.clone());alias.set(machine.alias.clone());other.set(String::new());selected.set(machine.id.clone())},
                         strong{"{machine.alias}"}span{"{status} · {label} {machine.material} · {queued} 项"}}}}
@@ -144,7 +155,8 @@ pub fn Center(
                 if shown.is_empty(){p{"没有任务"}}
                 for job in shown.into_iter().skip(pos*limit).take(limit).cloned(){
                     {let title=if job.request.title.is_empty(){job.request.template.as_ref().map(|t|t.name.clone()).unwrap_or_else(||job.id.chars().take(8).collect())}else{job.request.title.clone()};
-                    rsx!{button{class:"fleet-row",onclick:move |_|{index.set(job.done.min(job.total.saturating_sub(1)));selected.set(job.id.clone())},strong{"{title}"}span{"{phase(&job)} · {job.done}/{job.total}"}}}}
+                    let summary=page_status(&job,job.done.min(job.total.saturating_sub(1))+1);
+                    rsx!{button{class:"fleet-row",onclick:move |_|{index.set(job.done.min(job.total.saturating_sub(1)));selected.set(job.id.clone())},strong{"{title}"}span{"{summary} · {job.done}/{job.total}"}}}}
                 }
             }
             if last>0{footer{button{disabled:pos==0,onclick:move |_|page.set(pos-1),"上一页"}span{"{pos+1} / {last+1}"}button{disabled:pos==last,onclick:move |_|page.set(pos+1),"下一页"}}}
@@ -168,15 +180,19 @@ pub fn Center(
         }}else if let Some(j)=j{ div{class:"fleet-detail",
             {let id=j.id.clone();let current=index().min(j.total.saturating_sub(1));
             let img={db::open().ok().and_then(|c|c.query_row("select preview from pages where job=?1 and n=?2 % (select count(*) from pages where job=?1)",params![id,current],|r|r.get::<_,String>(0)).ok())};
-            let n=j.total;
-            let resolve=move |act:&str|diagnose(db::open().and_then(|mut c|db::resume(&mut c,&id,act)));
+            let n=j.total; let summary=page_status(&j,current+1); let requested=j.request.transport.map(Transport::label).unwrap_or("自动");
+            let resolve=move |act:&str|diagnose(db::open().and_then(|mut c|db::resume_page(&mut c,&id,act,Some(current+1))));
             let mut next=resolve.clone();let mut retry=resolve;
             rsx!{
                 p{"{phase(&j)} · {j.done}/{j.total}　{j.reason}"}
+                span{"派单 {requested} · 第 {current+1} 张　{summary}"}
                 {let device=j.machine.clone().or_else(||j.request.device.map(|id|id.to_string()));let target=device.as_ref().and_then(|id|list.iter().find(|m|&m.id==id)).map(|m|m.alias.clone()).or(device).unwrap_or_else(||"按装纸选机".into());let paper=stocks.iter().find(|s|Some(s.id)==j.request.media).map(|s|s.name.as_str()).unwrap_or("");rsx!{span{"{j.source} · {target}　{paper} {j.request.material}"}}}
+                if j.attempts.iter().filter(|a|a.page==current+1).count()>1 {
+                    select{"aria-label":"本张发送记录",for a in j.attempts.iter().filter(|a|a.page==current+1).rev(){option{"{a.link} · {a.status} · {a.token:04X}"}}}
+                }
                 if let Some(img)=img{img{class:"fleet-preview",src:img,alt:"打印点阵预览"}}
                 if n>0{div{class:"actions",button{disabled:index()==0,onclick:move |_|index.set(index()-1),"上一张"}span{"{index()+1} / {n}"}button{disabled:index()+1>=n,onclick:move |_|index.set(index()+1),"下一张"}}}
-                if j.phase=="uncertain"{div{class:"actions",button{onclick:move |_|next("printed"),"第 {j.done+1} 张已出，继续"}button{onclick:move |_|retry("reprint"),"补打第 {j.done+1} 张后继续"}}}
+                if j.phase=="uncertain" && current==j.done{div{class:"actions",button{onclick:move |_|next("printed"),"第 {j.done+1} 张已出，继续"}button{onclick:move |_|retry("reprint"),"补打第 {j.done+1} 张后继续"}}}
                 if j.phase=="held"{
                     button{onclick:move |_|{let mut r=j.request.clone();if r.device.is_none(){r.device=j.machine.as_deref().and_then(|id|id.parse().ok())}edit_job.set(Some(r))},"修改本次内容与排版"}
 
@@ -232,7 +248,7 @@ pub fn Review(
             label{"修改本次内容" select{value:"{key}",onchange:move|e|field.set(e.value()),option{value:"","标题"}for name in r.fields.keys(){option{value:"{name}","{name}"}}}}
             input{"aria-label":"字段内容",value:"{value}",oninput:move|e|{if key.is_empty(){draft.write().title=e.value()}else{draft.write().fields.insert(key.clone(),e.value());}page.set(0)}}
         }
-        div{class:"actions",label{"允许拆张" input{type:"checkbox",checked:r.allow_split,onchange:move|e|{draft.write().allow_split=e.checked();page.set(0)}}}
+        div{class:"actions",label{"链路" select{value:r.transport.map(Transport::label).unwrap_or("auto"),onchange:move|e|draft.write().transport=match e.value().as_str(){"USB"=>Some(Transport::Usb),"BLE"=>Some(Transport::Ble),_=>None},option{value:"auto","自动（优先 USB）"}option{value:"USB","USB"}option{value:"BLE","BLE"}}}label{"允许拆张" input{type:"checkbox",checked:r.allow_split,onchange:move|e|{draft.write().allow_split=e.checked();page.set(0)}}}
             label{"浓度" select{value:r.density.unwrap_or(0).to_string(),onchange:move|e|draft.write().density=e.value().parse::<u8>().ok().filter(|v|*v>0),option{value:"0","随设备"}for n in 1..=15{option{value:"{n}","{n}"}}}}}
         match &*result{
             Ok(pages)=>{let n=pages.len();let i=page().min(n-1);let p=&pages[i];

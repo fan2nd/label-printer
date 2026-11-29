@@ -31,10 +31,14 @@ impl Candidate {
                 Model::N1 => Device::N1(
                     crate::printer::Printer::connect_endpoint(a, p, self.name.clone()).await?,
                 ),
-                _ => {
+                Model::P0 => Device::P0(crate::p0::Printer::ble(p, self.name.clone()).await?),
+                Model::P2 => {
                     Device::P2(crate::p2::Printer::connect_endpoint(a, p, self.name.clone()).await?)
                 }
             },
+            Port::Hid(p) if self.model == Model::P0 => {
+                Device::P0(crate::p0::Printer::usb(p).await?)
+            }
             Port::Hid(p) => Device::P2Usb(crate::p2::usb::Printer::connect_path(p).await?),
             Port::Serial(p) => Device::N1(crate::printer::Printer::connect_usb(p).await?),
         };
@@ -133,12 +137,20 @@ fn usb_candidates() -> Result<Vec<Candidate>> {
     for i in hidapi::HidApi::new()
         .map_err(err)?
         .device_list()
-        .filter(|i| i.vendor_id() == 0x3533 && i.product_id() == 0x5a11)
+        .filter(|i| {
+            i.vendor_id() == 0x3533
+                && (i.product_id() == 0x5a11
+                    || (i.product_id() == 0x5c40 && i.usage_page() == 0xff))
+        })
     {
         out.push(Candidate {
             key: format!("hid:{}", i.path().to_string_lossy()),
-            name: "P2".into(),
-            model: Model::P2,
+            name: String::new(),
+            model: if i.product_id() == 0x5c40 {
+                Model::P0
+            } else {
+                Model::P2
+            },
             serial: None,
             port: Port::Hid(i.path().into()),
         });
@@ -228,6 +240,8 @@ pub async fn ble(devices: Devices) {
                                     };
                                     let model = if crate::p2::is_p2(&name) {
                                         Model::P2
+                                    } else if crate::p0::matches(&name) {
+                                        Model::P0
                                     } else if name.split(['-', '_']).next() == Some("N1") {
                                         Model::N1
                                     } else {

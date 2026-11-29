@@ -17,15 +17,15 @@ fn write(device: &HidDevice, data: &[u8]) -> Result<(), String> {
     for chunk in data.chunks(MAX_PAYLOAD) {
         let n = device
             .write(&report(chunk))
-            .map_err(|e| format!("P2 USB 写入失败：{e}"))?;
+            .map_err(|e| format!("USB HID 写入失败：{e}"))?;
         if n != 64 {
-            return Err("P2 USB 报告写入不完整。".into());
+            return Err("USB HID 报告写入不完整。".into());
         }
     }
     Ok(())
 }
 
-fn query(device: &HidDevice, cmd: u8, args: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn query(device: &HidDevice, cmd: u8, args: &[u8]) -> Result<Vec<u8>, String> {
     let mut q = vec![0x1f, cmd, args.len() as u8];
     q.extend_from_slice(args);
     q.push(!q[1..].iter().fold(0u8, |s, b| s.wrapping_add(*b)));
@@ -35,7 +35,7 @@ fn query(device: &HidDevice, cmd: u8, args: &[u8]) -> Result<Vec<u8>, String> {
         let mut r = [0; 64];
         let n = device
             .read_timeout(&mut r, 200)
-            .map_err(|e| format!("P2 USB 读取失败：{e}"))?;
+            .map_err(|e| format!("USB HID 读取失败：{e}"))?;
         if n < 6 || r[0] != ID || usize::from(r[1]) + 2 > n {
             continue;
         }
@@ -53,7 +53,7 @@ fn query(device: &HidDevice, cmd: u8, args: &[u8]) -> Result<Vec<u8>, String> {
         }
         return Ok(packet[3..packet.len() - 1].to_vec());
     }
-    Err("P2 未回复 USB 查询，请检查数据线、设备状态和端口占用。".into())
+    Err("设备未回复 USB 查询，请检查数据线、设备状态和端口占用。".into())
 }
 
 fn budget(device: &HidDevice) -> Result<usize, String> {
@@ -89,6 +89,28 @@ fn next_block(messages: &[Vec<u8>], available: usize, block: &mut Vec<u8>) -> us
         consumed += 1;
     }
     consumed
+}
+
+pub(crate) fn send_blocks(device: &HidDevice, messages: &[Vec<u8>]) -> Result<(), String> {
+    let mut pending = messages;
+    let mut block = Vec::new();
+    while let Some(first) = pending.first() {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let available = loop {
+            let available = budget(device)?;
+            if available >= first.len() {
+                break available;
+            }
+            if Instant::now() >= deadline {
+                return Err("USB HID 缓冲区持续忙碌。".into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let count = next_block(pending, available, &mut block);
+        write(device, &block)?;
+        pending = &pending[count..];
+    }
+    Ok(())
 }
 
 pub struct Printer {
@@ -134,27 +156,10 @@ impl Printer {
             .chain([super::density_command(density)?.to_vec()])
             .chain(rows)
             .collect();
-        let device = self.device.take().ok_or("P2 USB 已断开。")?;
+        let device = self.device.take().ok_or("USB HID 已断开。")?;
         self.device = Some(
             tokio::task::spawn_blocking(move || -> Result<_, String> {
-                let mut pending = messages.as_slice();
-                let mut block = Vec::new();
-                while let Some(first) = pending.first() {
-                    let deadline = Instant::now() + Duration::from_secs(30);
-                    let available = loop {
-                        let available = budget(&device)?;
-                        if available >= first.len() {
-                            break available;
-                        }
-                        if Instant::now() >= deadline {
-                            return Err("P2 USB 缓冲区持续忙碌。".into());
-                        }
-                        std::thread::sleep(Duration::from_millis(100));
-                    };
-                    let count = next_block(pending, available, &mut block);
-                    write(&device, &block)?;
-                    pending = &pending[count..];
-                }
+                send_blocks(&device, &messages)?;
                 Ok(device)
             })
             .await

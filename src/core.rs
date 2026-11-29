@@ -537,8 +537,12 @@ impl TextInk {
             return Err("文字只支持单行可打印字符。".into());
         }
         let family = match font_family {
-            Some(name) => format!("{}, sans-serif", xml_text(&format!("{name:?}"))),
-            None => "sans-serif".into(),
+            Some(name) => format!(
+                "{}, {}, sans-serif",
+                xml_text(&format!("{name:?}")),
+                crate::raster::LABEL_FONT
+            ),
+            None => format!("{}, sans-serif", crate::raster::LABEL_FONT),
         };
         let escaped = xml_text(content);
         let source = format!("<svg xmlns='http://www.w3.org/2000/svg' width='1' height='1'><text font-family='{family}' font-size='{font_size}' xml:space='preserve'>{escaped}</text></svg>");
@@ -843,7 +847,12 @@ fn sheet_svg<'a>(media: &Media, items: impl Iterator<Item = (&'a Field, &'a str)
             _ => "",
         };
         let (w, h) = field.footprint();
-        let font = xml_text(field.font_family.as_deref().unwrap_or(""));
+        let font = xml_text(
+            field
+                .font_family
+                .as_deref()
+                .unwrap_or(crate::raster::LABEL_FONT),
+        );
         write!(
             svg,
             "<g data-quality='{key}' data-region='{} {} {w} {h}' data-font='{}:{font}' transform='translate({} {})'>{artwork}</g>",
@@ -882,6 +891,40 @@ pub fn preflight(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_label_font_covers_component_markings_at_print_resolution() {
+        let ink = TextInk::shape("0O1Il 10 kΩ ±1% 防反接 AO3401A", 20, None).unwrap();
+        let Some(resvg::usvg::Node::Text(t)) = ink.tree.root().children().first() else {
+            panic!("missing text")
+        };
+        let glyphs: Vec<_> = t
+            .layouted()
+            .iter()
+            .flat_map(|span| &span.positioned_glyphs)
+            .collect();
+        assert!(glyphs.len() > 20);
+        for g in glyphs {
+            assert_ne!(g.id.0, 0);
+            assert!(
+                ink.tree
+                    .fontdb()
+                    .face(g.font)
+                    .unwrap()
+                    .families
+                    .iter()
+                    .any(|(name, _)| name == crate::raster::LABEL_FONT),
+                "{}",
+                g.text
+            );
+        }
+        for (a, b) in [("000", "0I0"), ("0000", "0防0")] {
+            assert_eq!(
+                TextInk::shape(a, 20, None).unwrap().size.0,
+                TextInk::shape(b, 20, None).unwrap().size.0
+            );
+        }
+    }
 
     #[test]
     fn shape_masks_preserve_edges_holes_and_rotation() {
