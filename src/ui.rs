@@ -154,6 +154,7 @@ pub fn App() -> Element {
     let mut values = use_signal(core::Row::new);
     let variables = use_memo(move || core::variable_names(&template.read()));
     let mut recent = use_signal(|| storage::recent_templates().unwrap_or_default());
+    let mut selected_model = use_signal(Model::default);
     let recent_tiles = use_memo(move || {
         use base64::{engine::general_purpose::STANDARD, Engine};
         let library = library.read();
@@ -163,6 +164,9 @@ pub fn App() -> Element {
             .filter_map(|name| {
                 let i = library.iter().position(|t| &t.name == name)?;
                 let t = &library[i];
+                if t.media.id != template.read().media.id || !selected_model().offers(&t.media) {
+                    return None;
+                }
                 let sample = core::variable_names(t)
                     .into_iter()
                     .map(|k| (k, "1".into()))
@@ -214,6 +218,7 @@ pub fn App() -> Element {
     let mut busy = use_signal(|| false);
     let mut auto_preview = use_signal(|| None::<crate::service::Request>);
     let mut device_panel = use_signal(|| false);
+    let mut compact_pane = use_signal(|| "画布");
     let mut inspector_tab = use_signal(|| "规格");
     let mut usb_mode = use_signal(|| false);
     let mut target_alias = use_signal(String::new);
@@ -222,10 +227,11 @@ pub fn App() -> Element {
             notice.set((e, true))
         }
     });
-    let mut selected_model = use_signal(Model::default);
+
     let mut select_item = move |i: usize| {
         field.set(i);
         inspector_tab.set("属性");
+        compact_pane.set("面板");
     };
     let mut dragged_layer = use_signal(|| None::<(i32, uuid::Uuid)>);
     let mut move_layer = move |from: usize, to: usize| {
@@ -341,6 +347,14 @@ pub fn App() -> Element {
                         Some(FieldBinding::Fixed(value)) => {
                             fixed.insert(field.clone(), value.clone());
                         }
+                        None if template
+                            .read()
+                            .elements
+                            .iter()
+                            .any(|f| f.detail_fields.contains(field)) =>
+                        {
+                            fixed.insert(field.clone(), String::new());
+                        }
                         None => {}
                     }
                 }
@@ -417,7 +431,7 @@ pub fn App() -> Element {
     let linked = connection.read().is_some();
     let model = selected_model();
     let model_name = model.name();
-    let supported_stock = model.supported_stock();
+
     let delivery = if model == Model::P0 {
         "已完成"
     } else if model != Model::P2 {
@@ -544,18 +558,19 @@ pub fn App() -> Element {
         Some(false) => "直角 · ",
         None => "",
     };
-    let supported_media = model.supports(&media);
+    let supported_media = model.offers(&media);
     let media_choices = use_memo(move || {
         core::builtin_media()
             .iter()
             .map(|(_, m, _)| m.clone())
             .chain(media_library.read().iter().cloned())
+            .filter(|m| selected_model().offers(m))
             .collect::<Vec<_>>()
     });
     let media_selector = media_choices
         .read()
         .iter()
-        .position(|m| *m == media)
+        .position(|m| m.id == media.id)
         .map(|i| i.to_string())
         .unwrap_or_default();
     let template_selector = library
@@ -565,7 +580,49 @@ pub fn App() -> Element {
         .map(|i| i.to_string())
         .unwrap_or_default();
 
+    let mut select_device_media = move |model: Model, loaded: Option<&str>| {
+        selected_model.set(model);
+        if model.offers(&template.peek().media) {
+            return;
+        }
+        if let Some(stock) = core::builtin_media()
+            .iter()
+            .map(|(_, m, _)| m)
+            .chain(media_library.read().iter())
+            .find(|m| model.offers(m) && loaded == Some(m.id.to_string().as_str()))
+            .cloned()
+        {
+            template.write().media = stock;
+            view_turns.set(0);
+            page.set(0);
+        } else {
+            inspector_tab.set("规格");
+            compact_pane.set("面板");
+        }
+    };
+    let part_thumbnails = use_memo(move || {
+        storage::presets()
+            .iter()
+            .filter(|p| {
+                p.template
+                    .elements
+                    .iter()
+                    .any(|f| !f.detail_fields.is_empty())
+            })
+            .filter_map(|p| {
+                let svg = core::render_svg(&p.template, &p.values, "0001").ok()?;
+                let png = Model::P0.preview_png(&svg, &p.template.media).ok()?;
+                Some((p.template.id, png))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    });
     let mut load_template = move |item: Template, defaults: core::Row| {
+        let is_parts = |t: &Template| t.elements.iter().any(|f| !f.detail_fields.is_empty());
+        if is_parts(&item) && is_parts(&template.peek()) {
+            template.set(item);
+            field.set(0);
+            return;
+        }
         if !core::variable_names(&item).is_empty() {
             inspector_tab.set("数据");
         }
@@ -590,7 +647,7 @@ pub fn App() -> Element {
     let total =
         PrintJob::new(PrintScope::Batch, label_count, copy_count).map_or(0, |job| job.len());
     let batch_valid = total > 0;
-    let can_print = !is_busy && !printing() && label_count > 0;
+    let can_print = supported_media && !is_busy && !printing() && label_count > 0;
     let mut open_manual = move |scope: PrintScope| {
         let Some(job) = PrintJob::new(scope, label_count, copy_count) else {
             return;
@@ -618,6 +675,7 @@ pub fn App() -> Element {
         };
         match records {
             Ok(records) => manual.set(Some(Arc::new(crate::service::manual::Draft {
+                model,
                 media: template.peek().media.clone(),
                 title: template.peek().name.clone(),
                 records,
@@ -690,11 +748,10 @@ pub fn App() -> Element {
                 crate::service::panel::Center {open:device_panel,notice,
                     on_target:move |m:crate::service::db::Machine|{
                         if device_key()!=m.id{quality_profile.set(None);p2_density.set(crate::p2::DEFAULT_DENSITY);}
-                        selected_model.set(m.model);usb_mode.set(m.usb);device_key.set(m.id.clone());target_alias.set(m.alias.clone());
-                        if let Ok(stocks)=crate::service::media_list(){if let Some(s)=stocks.into_iter().find(|s|Some(s.id.to_string())==m.media){if template.peek().media!=s{view_turns.set(0);}template.write().media=s;page.set(0)}}
+                        select_device_media(m.model,m.media.as_deref());usb_mode.set(m.usb);device_key.set(m.id.clone());target_alias.set(m.alias.clone());
                         connection.set(Some(Arc::new(Mutex::new(Model::client(m)))));device_panel.set(false);
                     },
-                    on_offline:move |model|{connection.set(None);device_key.set(String::new());selected_model.set(model);view_turns.set(0);template.write().media=Media::for_model(model);page.set(0);device_panel.set(false)}
+                    on_offline:move |model|{connection.set(None);device_key.set(String::new());select_device_media(model,None);device_panel.set(false)}
                 }
             }else if quality_open(){
                 crate::quality::panel::QualityPanel {media:media.clone(),device:device_key(),connection,active:quality_profile,open:quality_open,notice,busy,density:p2_density}
@@ -731,7 +788,16 @@ pub fn App() -> Element {
                     span { class:"toolbar-notice muted", role:"status", "{msg}" }
                 }
             }
-            main { class: "workspace",
+            main { class: "workspace", "data-pane":compact_pane(),
+                nav {class:"compact-panes","aria-label":"工作区视图",
+                    for pane in ["画布","组件","面板"] {
+                        button {type:"button","aria-pressed":compact_pane()==pane,onclick:move |_|compact_pane.set(pane),"{pane}"}
+                    }
+                    if compact_pane()=="面板" {
+                        if let Ok(src)=&*dot_preview.read(){img {src:"{src}",alt:"本张打印预览"}}
+                    }
+                }
+
                 aside { class:"palette",
                     h2 { "插入组件" }
                     div {class:"palette-grid",
@@ -744,7 +810,7 @@ pub fn App() -> Element {
                                         let w = w.min(across).max(1);
                                         let h = h.min(down).max(1);
                                         let offset = 4 + 8 * (i as u32 % 8);
-                                        let mut item=Field {adaptive:false, rotation:0,stroke_dots:1,filled:false,id:uuid::Uuid::new_v4(), picture:None, kind, text: text.into(), x:0, y:0, w, h, font_family:None,font_size:(kind == Kind::Text).then_some(22), module_size:matches!(kind, Kind::Barcode | Kind::Qr).then_some(2)};
+                                        let mut item=Field {detail_fields:Vec::new(),adaptive:false, rotation:0,stroke_dots:1,filled:false,id:uuid::Uuid::new_v4(), picture:None, kind, text: text.into(), x:0, y:0, w, h, font_family:None,font_size:(kind == Kind::Text).then_some(22), module_size:matches!(kind, Kind::Barcode | Kind::Qr).then_some(2)};
                                         editor::insert_in_view(&mut item,m.canvas_size(),turns,offset,model.preview_feed_shift(&m));template.write().elements.push(item);
                                         select_item(i);
                                     }, svg {view_box:"0 0 24 24","aria-hidden":"true",path { d:icon }} span {"{label}"} }
@@ -842,13 +908,14 @@ pub fn App() -> Element {
                 section { class: "editor", "aria-label": "标签设计",
                     div { class: "section-row",
                         h2 { class:"document-title", "{save_name}" }
+
                         if model==Model::P2 && p2_density()==0 {span {class:"muted",title:current_level().err().unwrap_or_default(),match current_level(){Ok(l)=>rsx!{"本页浓度 {l}"},Err(_)=>rsx!{"本页需手选"}}}}
                         div { class:"actions",
                             button { r#type:"button", title:"顺时针旋转编辑视图 90°", onclick:move |_| view_turns.set((view_turns() + 1) % 4), "旋转视图 · {angle}°" }
-                        button{disabled:is_busy,onclick:move |_|{
+                        button{disabled:is_busy || !supported_media,onclick:move |_|{
                             let t=template();let row=batch_rows.read().as_ref().ok().and_then(|v|v.get(current_page)).cloned().unwrap_or_default();
                             let seq=Sequence{start:start(),step:step(),pad:pad()}.at(current_page).unwrap_or_default();
-                            auto_preview.set(Some(crate::service::Request{transport:None,job_id:uuid::Uuid::new_v4(),sequence:seq,device:device_key().parse().ok(),media:Some(t.media.id),material:String::new(),title:t.name.clone(),fields:row,qr:None,barcode:None,image:None,template:Some(t),allow_split:false,copies:1,density:(model==Model::P2 && p2_density()>0).then_some(p2_density()),raster:None}));
+                            auto_preview.set(Some(crate::service::Request{model:None,port:None,transport:None,job_id:uuid::Uuid::new_v4(),sequence:seq,device:device_key().parse().ok(),media:Some(t.media.id),material:String::new(),title:t.name.clone(),fields:row,qr:None,barcode:None,image:None,template:Some(t),allow_split:false,copies:1,density:(model==Model::P2 && p2_density()>0).then_some(p2_density()),raster:None}));
                         },"自动排版"}
                         button { r#type:"button", disabled:!can_print || invalid_page, onclick:move |_| {open_manual(PrintScope::Current(current_page))}, "试打当前页" }
                         }
@@ -858,6 +925,11 @@ pub fn App() -> Element {
                             div { class:"dot-viewport",
                                 div { class:"label-sheet",
                                     style:"--sheet-ratio:{view_ratio};aspect-ratio:{view_w}/{view_h}",
+                                    if let Some(f)=template.read().elements.get(field()).filter(|f|!f.detail_fields.is_empty() && f.w<w) {
+                                        div {class:"layout-guide",style:"width:{100.0*f64::from(w)/f64::from(view_w)}%;height:{100.0*f64::from(h)/f64::from(view_h)}%;transform:translate(-50%,-50%) rotate({angle}deg)",
+                                            span {style:"left:{100.0*f.x as f64/f64::from(w)}%;width:{100.0*f64::from(f.w)/f64::from(w)}%", "{f.w as f64 * 25.4 / media.dpi as f64:.0} mm"}
+                                        }
+                                    }
                                     div { id:"label-canvas", class:"label-canvas", style:"{paper_outline};position:absolute;left:50%;top:50%;width:{100.0*f64::from(w)/f64::from(view_w)}%;height:{100.0*f64::from(h)/f64::from(view_h)}%;transform:translate(-50%,-50%) rotate({angle}deg)", "aria-label":"标签画布",
                                         "data-w":"{w}", "data-h":"{h}", "data-disabled":"{is_busy}",
                                         onresize:move |event| {
@@ -935,8 +1007,11 @@ pub fn App() -> Element {
                             }
                         }
                     }
-                    if linked && !supported_media {
-                        p { class: "muted", "当前机型 {model_name} 支持 {supported_stock}。打印时可另选设备。" }
+                    if !supported_media {
+                        p { class: "muted", "待选规格 · 当前显示原稿" }
+                    }
+                    if using_table && canvas_items.read().iter().any(|(_,art)| art.as_ref().is_some_and(|a|a.contains("data-small-line='0-true'") || a.contains("data-small-line='1-true'"))) {
+                        p {class:"muted","本页打印字号偏小"}
                     }
                     if template.read().elements.is_empty() {
                         p { class:"muted", "从组件栏选择要插入的内容。" }
@@ -1084,7 +1159,7 @@ pub fn App() -> Element {
                     }
                     if inspector_tab()=="规格" {
                     section { class: "region",
-                        label { "规格（纸宽 × 走纸长）", select { disabled: is_busy, value: "{media_selector}", onchange: move |e| {
+                        label { "规格（纸宽 × 走纸长）", select { autofocus:!supported_media, onmounted:move |e| async move {if !supported_media {let _=e.set_focus(true).await;}}, disabled: is_busy, value: "{media_selector}", onchange: move |e| {
                             if let Ok(i) = e.value().parse::<usize>() {
                                 if let Some(stock) = media_choices.read().get(i).cloned() {
                                     view_turns.set(0);template.write().media = stock;
@@ -1093,7 +1168,7 @@ pub fn App() -> Element {
                             }
                         },
                             if media_selector.is_empty() {
-                                option { value:"", "{media.name}（模板规格）" }
+                                option { value:"", if supported_media {"{media.name}（模板规格）"} else {"选择规格…"} }
                             }
                             for (i, entry) in media_choices.read().iter().enumerate() {
                                 option { key:"{i}", value:"{i}", "{entry.name}" }
@@ -1115,14 +1190,24 @@ pub fn App() -> Element {
                     }
                     if inspector_tab()=="模板" {
                     section { class: "region", "aria-label":"模板库",
-                        for (_, stock, _) in core::builtin_media() {
-                            if stock.id == media.id && storage::presets().iter().any(|p| p.template.media.id == stock.id) {
-                                span {class:"muted","{stock.name}"}
-                                div {class:"actions",for preset in storage::presets().iter().filter(|p| p.template.media.id == stock.id) {
-                                    button {key:"{preset.template.id}",r#type:"button",disabled:is_busy,onclick:move |_| {
-                                        load_template(preset.template.duplicate(),preset.values.clone());
-                                    }, "{preset.template.name.split('·').next().unwrap().trim()}" }
-                                } }
+                        if supported_media {
+                            div {class:"part-layouts",
+                                for preset in storage::presets().iter().filter(|p| p.template.media.id==media.id && part_thumbnails.read().contains_key(&p.template.id)) {
+                                    button {key:"{preset.template.id}",type:"button",disabled:is_busy,
+                                        "aria-pressed":template.read().elements.first().is_some_and(|f| !f.detail_fields.is_empty() && f.w==preset.template.elements[0].w),
+                                        onclick:move |_|load_template(preset.template.duplicate(),preset.values.clone()),
+                                        img {class:"part-thumb",src:"{part_thumbnails.read()[&preset.template.id]}",alt:""}
+                                        "{preset.template.name.split('·').next_back().unwrap().trim()}"
+                                    }
+                                }
+                            }
+                            div {class:"actions",
+                                for preset in storage::presets().iter().filter(|p| p.template.media.id==media.id && !part_thumbnails.read().contains_key(&p.template.id)) {
+                                    button {key:"{preset.template.id}",type:"button",disabled:is_busy,
+                                        onclick:move |_|load_template(preset.template.duplicate(),preset.values.clone()),
+                                        "{preset.template.name.split('·').next().unwrap().trim()}"
+                                    }
+                                }
                             }
                         }
                         if !recent_tiles.read().is_empty() {
@@ -1136,14 +1221,14 @@ pub fn App() -> Element {
                                 }
                             }
                         }
-                        if !library.read().is_empty() {
+                        if supported_media && library.read().iter().any(|t| t.media.id==media.id) {
                             label { "本机模板", select { disabled: is_busy, value: "{template_selector}", onchange: move |e| {
                                 if let Ok(i) = e.value().parse::<usize>() {
                                     open_template(i);
                                 }
                             },
                                 option { value: "", selected:template_selector.is_empty(), "选择模板…" }
-                                for (i, entry) in library.read().iter().enumerate() {
+                                for (i, entry) in library.read().iter().enumerate().filter(|(_,t)|t.media.id==media.id) {
                                     option { key:"{entry.id}", value:"{i}", selected:entry.id==template.read().id, "{entry.name}" }
                                 }
                             } }
@@ -1210,12 +1295,16 @@ pub fn App() -> Element {
                     }
                     if inspector_tab()=="数据" {
                     if !variables.read().is_empty() && !using_table {
-                        section { class:"region",
+                        section { class:"region template-inputs",
                             h2 { "填写模板" }
                             for key in variables() {
-                                label { key:"{key}", "{key}", input {disabled:is_busy, value:values.read().get(&key).cloned().unwrap_or_default(),
+                                {let small=canvas_items.read().iter().any(|(f,art)| {
+                                    let line=if f.detail_fields.contains(&key) {1} else if f.text==format!("{{{key}}}") {0} else {return false};
+                                    art.as_ref().is_some_and(|a|a.contains(&format!("data-small-line='{line}-true'")))
+                                });
+                                rsx!{label { key:"{key}", "{key}", input {disabled:is_busy, value:values.read().get(&key).cloned().unwrap_or_default(),
                                     oninput:move |e| {values.write().insert(key.clone(),e.value());}
-                                } }
+                                } if small {small { "打印字号偏小" }} }}}
                             }
                         }
                     }
@@ -1307,7 +1396,7 @@ pub fn App() -> Element {
                                                     }
                                                     page.set(0);
                                                 },
-                                                    option { value:"", "请选择对应列" }
+                                                    option { value:"", if template.read().elements.iter().any(|f|f.detail_fields.contains(&edit_key)) {"留空"} else {"请选择对应列"} }
                                                     for (i, header) in table.headers.iter().enumerate() {
                                                         {
                                                             let sample: String = table.rows.iter().map(|row| row[i].trim())

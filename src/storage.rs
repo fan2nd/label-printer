@@ -8,7 +8,7 @@ use std::{
 };
 
 pub(crate) fn path(file: &str) -> Result<PathBuf, String> {
-    Ok(ProjectDirs::from("", "N1 Label Studio", "N1 Label Studio")
+    Ok(ProjectDirs::from("", "", env!("CARGO_PKG_NAME"))
         .ok_or_else(|| "系统没有提供用户数据目录。".to_string())?
         .data_local_dir()
         .join(file))
@@ -287,6 +287,60 @@ mod tests {
             }
         }
         assert!(!ids.contains(&uuid::Uuid::nil()));
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn parts_fit_each_record_and_left_presets_leave_the_tail_blank() {
+        use crate::core::{render_svg, Row};
+        use crate::device::Model;
+        for preset in presets()
+            .iter()
+            .filter(|p| p.template.name.starts_with("P0 元器件"))
+        {
+            let t = &preset.template;
+            let region = t.elements[0].w as usize;
+            let long = "LongPartNumber".repeat(10);
+            for (model, brand, kind) in [
+                ("RP2354A", "", ""),
+                ("24 MHz", "YXC", "XTAL"),
+                ("TLV75533PDBVR", "TI", "LDO"),
+                (long.as_str(), "", "LDO"),
+            ] {
+                let row = Row::from([
+                    ("型号".into(), model.into()),
+                    ("品牌".into(), brand.into()),
+                    ("类型".into(), kind.into()),
+                ]);
+                let svg = render_svg(t, &row, "0001").unwrap();
+                assert!(svg.contains(model));
+                if !kind.is_empty() {
+                    assert!(svg.contains(kind));
+                }
+                assert!(!svg.contains("·</title>"));
+                let pixels = Model::P0.rasterize(&svg, &t.media).unwrap();
+                assert!(pixels[region * 12..].iter().all(|v| *v == 0));
+                let mut columns = pixels
+                    .chunks_exact(12)
+                    .enumerate()
+                    .filter(|(_, col)| col.iter().any(|b| *b != 0))
+                    .map(|(x, _)| x);
+                let left = columns.next().unwrap();
+                let right = columns.last().unwrap();
+                if model == long {
+                    assert!(svg.contains("data-small-line='0-true'"));
+                } else {
+                    assert!(
+                        left.abs_diff(region - 1 - right) <= 3,
+                        "{model}: {left}..{right}"
+                    );
+                }
+                assert_eq!(
+                    Model::P0.preview_png(&svg, &t.media).unwrap(),
+                    crate::raster::preview_png(&pixels, &t.media, 96).unwrap()
+                );
+            }
+        }
     }
 
     #[test]

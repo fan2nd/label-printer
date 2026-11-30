@@ -137,6 +137,7 @@ impl Content {
                     name: "CLI".into(),
                     media: stock.1.clone(),
                     elements: vec![Field {
+                        detail_fields: Vec::new(),
                         adaptive: false,
                         id: uuid::Uuid::new_v4(),
                         kind: Kind::Text,
@@ -266,14 +267,26 @@ pub fn run() -> Result<(), String> {
                 .build()
                 .map_err(|e| e.to_string())?
                 .block_on(async {
-                    let mut device = model
-                        .connect(matches!(transport, Transport::Usb), port)
-                        .await?;
-                    let sent = device.print_stock(&page, level, &media).await;
-                    let closed = device.disconnect().await;
-                    sent?;
-                    println!("{} 已发送 1 张。", model.name());
-                    closed.map_err(|e| format!("打印已发送，断开连接失败：{e}"))
+                    use crate::service::{self, db, manual};
+                    service::ensure()?;
+                    let id=uuid::Uuid::new_v4();
+                    let request:service::Request=serde_json::from_value(serde_json::json!({
+                        "job_id":id,"model":model,"transport":if matches!(transport,Transport::Usb){"usb"}else{"ble"},
+                        "port":port,"media":media.id,"raster":page,"density":level
+                    })).map_err(|e| e.to_string())?;
+                    db::submit(&mut db::open()?,&request)?;
+                    println!("已入队 {id}");
+                    let mut previous=String::new();
+                    loop {
+                        let (phase,done,total,reason)=manual::progress(&id.to_string())?;
+                        let status=format!("{phase} {done}/{total} {reason}");
+                        if status!=previous {println!("{status}");previous=status;}
+                        match phase.as_str() {
+                            "finished"=>break Ok::<(),String>(()),
+                            "uncertain"|"held"=>break Err(reason),
+                            _=>tokio::time::sleep(std::time::Duration::from_millis(180)).await,
+                        }
+                    }
                 })?;
         }
     }

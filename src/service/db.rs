@@ -71,8 +71,14 @@ pub fn submit(c: &mut Connection, r: &Request) -> Result<String> {
     submit_from(c, r, "CLI")
 }
 pub fn submit_from(c: &mut Connection, r: &Request, source: &str) -> Result<String> {
-    if r.device.is_none() && (r.media.is_none() || r.material.trim().is_empty()) {
+    if r.device.is_none()
+        && r.model.is_none()
+        && (r.media.is_none() || r.material.trim().is_empty())
+    {
         return Err("请选择目标设备或纸型及纸材。".into());
+    }
+    if r.port.is_some() && !(r.model == Some(Model::N1) && r.transport == Some(Transport::Usb)) {
+        return Err("串口路径只适用于 N1 USB".into());
     }
     if r.density.is_some_and(|n| !(1..=15).contains(&n)) || r.copies == 0 {
         return Err("请检查份数和打印浓度。".into());

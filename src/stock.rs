@@ -9,7 +9,9 @@ pub fn dots_at(mm: u16, dpi: u32) -> u32 {
     (u32::from(mm) * dpi * 10 + 127) / 254
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize, PartialOrd, Ord,
+)]
 pub enum Model {
     #[default]
     N1,

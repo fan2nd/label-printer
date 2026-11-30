@@ -59,6 +59,7 @@ pub fn import(path: &Path, view_size: (u32, u32)) -> Result<Field, String> {
     let (mw, mh) = view_size;
     let (w, h) = fit(width, height, mw, mh);
     Ok(Field {
+        detail_fields: Vec::new(),
         adaptive: false,
         rotation: 0,
         stroke_dots: 1,

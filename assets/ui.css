@@ -221,3 +221,25 @@ dialog.native-dialog {position:fixed; inset:0; margin:auto; height:max-content; 
 .manual-print select {min-width:0;max-width:100%;flex:1}
 .manual-print p,.manual-print h2 {margin:0}
 .manual-proof {width:100%;height:clamp(72px,21vh,160px);background:#eaecf1;image-rendering:pixelated}
+
+.part-layouts {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--s2)}
+.part-layouts:empty {display:none}
+.part-layouts [aria-pressed=true] {color:var(--blue);border-color:var(--blue)}
+.part-thumb {display:block;width:72px;height:29px;object-fit:contain;margin:0 auto 2px;border:1px solid var(--line);border-radius:3px}
+
+.layout-guide {position:absolute;left:50%;top:50%;pointer-events:none}
+.layout-guide span {position:absolute;bottom:100%;text-align:center;border-bottom:1px solid var(--control);font-size:var(--small);line-height:1.2;color:var(--muted)}
+.compact-panes {display:none}
+@media(max-width:680px) {
+  .workspace {grid-template: auto minmax(0,1fr) / minmax(0,1fr);align-content:stretch}
+  .compact-panes {display:flex;align-items:center;gap:var(--s1);padding:var(--s1) var(--s2);border-block:1px solid var(--line)}
+  .compact-panes img {width:90px;height:36px;object-fit:contain;margin-left:auto;image-rendering:pixelated}
+  .compact-panes [aria-pressed=true] {border-color:var(--blue);color:var(--blue)}
+  .workspace:not([data-pane="组件"]) > .palette,
+  .workspace:not([data-pane="画布"]) > .editor,
+  .workspace:not([data-pane="面板"]) > .inspector {display:none}
+  .inspector .template-inputs {grid-template-columns:repeat(3,minmax(0,1fr))}
+  .template-inputs h2 {grid-column:1/-1}
+  .inspector .numeric {grid-template-columns:repeat(4,minmax(0,1fr))}
+  .inspector {border-top:0}
+}

@@ -12,14 +12,6 @@ impl Model {
         }
     }
 
-    pub fn supported_stock(self) -> &'static str {
-        match self {
-            Self::P0 => "12 × 30 mm、12 × 22 mm 圆角标签",
-            Self::N1 => "12 × 25 mm 标签",
-            Self::P2 => "纸宽至多 57 mm、可印宽至多 384 点的间隙标签",
-        }
-    }
-
     pub fn supports(self, media: &Media) -> bool {
         match self {
             Self::P0 => {
@@ -30,6 +22,14 @@ impl Model {
             Self::N1 => media.is_known_n1(),
             Self::P2 => media.supports_p2(),
         }
+    }
+
+    /// Built-in stocks have an explicit catalog owner; custom stock follows hardware limits.
+    pub fn offers(self, media: &Media) -> bool {
+        crate::core::builtin_media()
+            .iter()
+            .find(|(_, m, _)| m.id == media.id)
+            .map_or_else(|| self.supports(media), |(owner, _, _)| *owner == self)
     }
 
     pub fn rasterize(self, svg: &str, media: &Media) -> Result<Vec<u8>, String> {
@@ -186,5 +186,20 @@ impl Device {
             }
             Self::P2(device) => device.disconnect().await,
         }
+    }
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+    #[test]
+    fn filter_by_catalog_owner_before_hardware_dimensions() {
+        let stock = Media::for_model(Model::P0);
+        assert!(Model::P2.supports(&stock));
+        assert!(!Model::P2.offers(&stock));
+        assert!(Model::P0.offers(&stock));
+        let mut custom = stock;
+        custom.id = uuid::Uuid::new_v4();
+        assert!(Model::P2.offers(&custom));
     }
 }

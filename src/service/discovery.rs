@@ -158,7 +158,16 @@ fn usb_candidates() -> Result<Vec<Candidate>> {
     Ok(out)
 }
 type Retries = BTreeMap<String, (std::time::Instant, Duration)>;
-async fn scan(devices: &Devices, candidates: Vec<Candidate>, usb: bool, retries: &mut Retries) {
+async fn scan(
+    devices: &Devices,
+    candidates: Vec<Candidate>,
+    usb: bool,
+    retries: &mut Retries,
+) -> BTreeMap<String, Model> {
+    let models: BTreeMap<_, _> = candidates
+        .iter()
+        .map(|c| (c.key.clone(), c.model))
+        .collect();
     let known: BTreeSet<_> = candidates.iter().map(|p| p.key.clone()).collect();
     let snapshot = devices.lock().unwrap().clone();
     for (key, dev) in snapshot {
@@ -202,30 +211,109 @@ async fn scan(devices: &Devices, candidates: Vec<Candidate>, usb: bool, retries:
             retries.insert(key, (std::time::Instant::now() + delay, delay));
         }
     }
+    models
+        .into_iter()
+        .filter(|(key, _)| retries.contains_key(key))
+        .collect()
 }
-pub async fn usb(devices: Devices) {
-    let mut retries = Retries::new();
-    loop {
-        if let Ok(Ok(items)) = tokio::task::spawn_blocking(usb_candidates).await {
-            scan(&devices, items, true, &mut retries).await
+#[derive(Default)]
+pub(super) struct ScanLink {
+    wake: tokio::sync::Notify,
+    requested: std::cell::Cell<Option<std::time::Instant>>,
+    outcome: std::cell::RefCell<Option<std::result::Result<BTreeMap<String, Model>, String>>>,
+}
+impl ScanLink {
+    fn request(&self, new_job: bool) {
+        let elapsed = self.requested.get().map(|t| t.elapsed());
+        if elapsed.is_some_and(|t| t < Duration::from_secs(30))
+            && (!new_job || self.outcome.borrow().is_none())
+        {
+            return;
         }
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        self.requested.set(Some(std::time::Instant::now()));
+        *self.outcome.borrow_mut() = None;
+        self.wake.notify_one();
+    }
+    pub fn waiting_status(
+        &self,
+        new_job: bool,
+        c: &rusqlite::Connection,
+        machine: Option<&str>,
+        request: &Request,
+    ) -> Result<String> {
+        self.request(new_job);
+        match self.outcome.borrow().as_ref() {
+            None => Ok("正在重新扫描".into()),
+            Some(Err(reason)) => Ok(reason.clone()),
+            Some(Ok(failed)) => {
+                for (key, model) in failed {
+                    if request.model.is_some_and(|m| m != *model)
+                        || request
+                            .port
+                            .as_ref()
+                            .is_some_and(|p| key != &format!("serial:{p}"))
+                    {
+                        continue;
+                    }
+                    if let Some(id) = machine {
+                        let matches = c
+                            .query_row(
+                                "select exists(select 1 from endpoints where machine=? and key=?)",
+                                rusqlite::params![id, key],
+                                |r| r.get::<_, bool>(0),
+                            )
+                            .map_err(err)?;
+                        if !matches {
+                            continue;
+                        }
+                    }
+                    return Ok("已发现设备，连接失败".into());
+                }
+                Ok("未发现匹配设备".into())
+            }
+        }
     }
 }
-pub async fn ble(devices: Devices) {
+#[derive(Default, Clone)]
+pub(super) struct Scans {
+    pub usb: std::rc::Rc<ScanLink>,
+    pub ble: std::rc::Rc<ScanLink>,
+}
+pub(super) async fn usb(devices: Devices, link: std::rc::Rc<ScanLink>) {
     let mut retries = Retries::new();
     loop {
+        let result = match tokio::task::spawn_blocking(usb_candidates).await {
+            Ok(Ok(items)) => Ok(scan(&devices, items, true, &mut retries).await),
+            _ => Err("USB 枚举失败".into()),
+        };
+        *link.outcome.borrow_mut() = Some(result);
+        tokio::select! {_=link.wake.notified()=>retries.clear(),_=tokio::time::sleep(Duration::from_secs(3))=>{}}
+    }
+}
+pub(super) async fn ble(devices: Devices, link: std::rc::Rc<ScanLink>) {
+    let mut retries = Retries::new();
+    'restart: loop {
         if let Ok(manager) = Manager::new().await {
             if let Ok(adapters) = manager.adapters().await {
-                for adapter in &adapters {
-                    let _ = adapter.start_scan(ScanFilter::default()).await;
+                let mut scanning = Vec::new();
+                for adapter in adapters {
+                    if adapter.start_scan(ScanFilter::default()).await.is_ok() {
+                        scanning.push(adapter);
+                    }
                 }
-                if !adapters.is_empty() {
+                if !scanning.is_empty() {
                     loop {
-                        tokio::time::sleep(Duration::from_secs(4)).await;
+                        tokio::select! {
+                            _=link.wake.notified()=>{
+                                retries.clear();
+                                for a in &scanning {let _=a.stop_scan().await;}
+                                continue 'restart;
+                            }
+                            _=tokio::time::sleep(Duration::from_secs(4))=>{}
+                        }
                         let mut items = Vec::new();
                         let mut working = false;
-                        for a in &adapters {
+                        for a in &scanning {
                             if let Ok(peripherals) = a.peripherals().await {
                                 working = true;
                                 for p in peripherals {
@@ -257,7 +345,8 @@ pub async fn ble(devices: Devices) {
                                 }
                             }
                         }
-                        scan(&devices, items, false, &mut retries).await;
+                        let failed = scan(&devices, items, false, &mut retries).await;
+                        *link.outcome.borrow_mut() = Some(Ok(failed));
                         if !working {
                             break;
                         }
@@ -265,6 +354,7 @@ pub async fn ble(devices: Devices) {
                 }
             }
         }
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        *link.outcome.borrow_mut() = Some(Err("蓝牙扫描未能启动或中断".into()));
+        tokio::select! {_=link.wake.notified()=>retries.clear(),_=tokio::time::sleep(Duration::from_secs(5))=>{}}
     }
 }

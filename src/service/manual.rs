@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 #[derive(Clone, PartialEq)]
 pub struct Draft {
+    pub model: Model,
     pub media: Media,
     pub title: String,
     pub records: Vec<String>,
@@ -21,11 +22,15 @@ struct Sheet {
     preview: String,
     level: Result<u8>,
 }
-fn prepare(d: &Draft, m: &Machine, preference: Option<u8>) -> Result<Vec<Sheet>> {
-    let profile = if m.model == Model::P2 && preference.unwrap_or(0) == 0 {
-        crate::quality::preferred(&m.id, &d.media)?
-    } else {
-        None
+fn prepare(
+    d: &Draft,
+    model: Model,
+    device: Option<&str>,
+    preference: Option<u8>,
+) -> Result<Vec<Sheet>> {
+    let profile = match (model, device, preference.unwrap_or(0)) {
+        (Model::P2, Some(id), 0) => crate::quality::preferred(id, &d.media)?,
+        _ => None,
     };
     let density = preference.unwrap_or(if profile.is_some() {
         0
@@ -35,8 +40,8 @@ fn prepare(d: &Draft, m: &Machine, preference: Option<u8>) -> Result<Vec<Sheet>>
     d.records
         .iter()
         .map(|svg| {
-            let pixels = m.model.rasterize(svg, &d.media)?;
-            let level = if m.model != Model::P2 {
+            let pixels = model.rasterize(svg, &d.media)?;
+            let level = if model != Model::P2 {
                 Ok(1)
             } else if density != 0 {
                 Ok(density)
@@ -47,7 +52,7 @@ fn prepare(d: &Draft, m: &Machine, preference: Option<u8>) -> Result<Vec<Sheet>>
                     .and_then(|p| crate::quality::recommend(p, &d.media, &pixels, svg))
             };
             let preview =
-                crate::raster::preview_png(&pixels, &d.media, m.model.head_dots().unwrap())?;
+                crate::raster::preview_png(&pixels, &d.media, model.head_dots().unwrap())?;
             Ok(Sheet {
                 pixels,
                 preview,
@@ -60,7 +65,7 @@ fn prepare(d: &Draft, m: &Machine, preference: Option<u8>) -> Result<Vec<Sheet>>
 fn enqueue(
     c: &mut Connection,
     d: &Draft,
-    m: &Machine,
+    machine: Option<&Machine>,
     sheets: &[Sheet],
     levels: &BTreeMap<usize, u8>,
     transport: Option<Transport>,
@@ -68,27 +73,31 @@ fn enqueue(
     let tx = c
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(err)?;
-    let live = db::machines(&tx)?
-        .into_iter()
-        .find(|v| v.id == m.id && v.online && !v.ambiguous)
-        .ok_or("设备已离线或身份已变，请重新选机")?;
-    if live.media != m.media || live.material != m.material {
-        return Err("装纸登记已变化，请核对后再确认".into());
-    }
     let stock = d.media.id.to_string();
-    let material = if live.media.as_ref() != Some(&stock) {
-        // The previous roll's material does not identify the replacement.
-        tx.execute(
-            "update machines set media=?,material='' where id=?",
-            params![stock, m.id],
-        )
-        .map_err(err)?;
-        String::new()
+    let id_target = machine.map(|m| m.id.as_str());
+    let material = if let Some(m) = machine {
+        let live = db::machines(&tx)?
+            .into_iter()
+            .find(|v| v.id == m.id && !v.ambiguous)
+            .ok_or("设备身份已变，请重新选机")?;
+        if live.media != m.media || live.material != m.material {
+            return Err("装纸登记已变化，请核对后再确认".into());
+        }
+        if live.media.as_ref() != Some(&stock) {
+            tx.execute(
+                "update machines set media=?,material='' where id=?",
+                params![stock, m.id],
+            )
+            .map_err(err)?;
+            String::new()
+        } else {
+            live.material
+        }
     } else {
-        live.material
+        String::new()
     };
     let id = Uuid::new_v4();
-    let r:Request=serde_json::from_value(serde_json::json!({"job_id":id,"device":m.id,"media":stock,"material":material,"title":d.title,"copies":d.copies,"transport":transport})).map_err(err)?;
+    let r:Request=serde_json::from_value(serde_json::json!({"job_id":id,"device":id_target,"model":machine.map(|m|m.model).unwrap_or(d.model),"media":stock,"material":material,"title":d.title,"copies":d.copies,"transport":transport})).map_err(err)?;
     db::insert_request(
         &tx,
         &r,
@@ -110,14 +119,14 @@ fn enqueue(
             .map_err(err)?;
         }
     }
-    tx.execute("update jobs set machine=?,planned_media=?,planned_material=?,total=?,phase='ready' where id=?",params![m.id,stock,material,sheets.len()*d.copies,id]).map_err(err)?;
+    tx.execute("update jobs set machine=?,planned_media=?,planned_material=?,total=?,phase='ready' where id=?",params![id_target,stock,material,sheets.len()*d.copies,id]).map_err(err)?;
     tx.commit().map_err(err)?;
     Ok(id)
 }
 
 fn candidates(mut devices: Vec<Machine>, stock: &Media) -> Vec<Machine> {
-    devices.retain(|m| m.online && !m.ambiguous && m.model.supports(stock));
-    devices.sort_by_key(|m| m.media.as_deref() != Some(&stock.id.to_string()));
+    devices.retain(|m| !m.ambiguous && m.model.supports(stock));
+    devices.sort_by_key(|m| (!m.online, m.media.as_deref() != Some(&stock.id.to_string())));
     devices
 }
 fn default_machine(list: &[Machine], stock: &Media) -> Option<String> {
@@ -182,19 +191,26 @@ pub fn Confirm(
     let plan = use_resource(move || {
         let snapshot = target();
         let draft = d();
+        let searching = devices.read().is_empty();
         let preference = snapshot
             .as_ref()
             .filter(|m| m.id == editor_target)
             .map(|_| initial_density);
         async move {
-            let machine = snapshot?;
-            let id = machine.id.clone();
-            let sheets = tokio::task::spawn_blocking(move || prepare(&draft, &machine, preference))
-                .await
-                .map_err(err)
-                .and_then(|r| r)
-                .map(Arc::new);
-            Some((id, sheets))
+            if snapshot.is_none() && !searching {
+                return None;
+            }
+            let model = snapshot.as_ref().map_or(draft.model, |m| m.model);
+            let id = snapshot.map(|m| m.id);
+            let key = id.clone();
+            let sheets = tokio::task::spawn_blocking(move || {
+                prepare(&draft, model, id.as_deref(), preference)
+            })
+            .await
+            .map_err(err)
+            .and_then(|r| r)
+            .map(Arc::new);
+            Some((key, sheets))
         }
     });
     let list = devices.read();
@@ -219,7 +235,10 @@ pub fn Confirm(
     let result = read
         .as_ref()
         .and_then(Option::as_ref)
-        .filter(|(id, _)| Some(id) == machine.as_ref().map(|m| &m.id))
+        .filter(|(id, _)| {
+            id.as_deref() == machine.as_ref().map(|m| m.id.as_str())
+                && (machine.is_some() || list.is_empty())
+        })
         .map(|(_, r)| r);
     let pages = result.and_then(|r| r.as_ref().ok()).cloned();
     let ready = pages.as_ref().is_some_and(|p| {
@@ -238,12 +257,13 @@ pub fn Confirm(
     rsx! {
         dialog{class:"dialog native-dialog manual-print","aria-label":"手动打印",onmounted:move|e|{let _=e;let _=document::eval("const d=document.querySelector('.manual-print');d.showModal();");},oncancel:move|_|on_close.call(()),
             h2{if draft.proof{"试打当前页"}else{"批量打印"}}
-            if list.is_empty(){p{role:"status","正在查找支持 {stock.name} 的打印机…"}}
+            if list.is_empty(){p{role:"status","等待 {draft.model.name()} · 提交后自动重扫"}}
             else {label{"打印机" select{value:"{selected}",onchange:move|e|{touched.set(true);selected.set(e.value());levels.write().clear();transport.set(None);error.set(String::new());},
                 option{value:"",selected:selected().is_empty(),"选择打印机"}
                 for m in list.iter(){ {let suffix=if list.iter().filter(|v|v.alias==m.alias).count()>1{format!(" · {}",&m.id[m.id.len().saturating_sub(6)..])}else{String::new()};rsx!{option{value:"{m.id}",selected:selected()==m.id,"{m.alias}{suffix} · {stock_name(m)}"}}} }
             }}}
             if let Some(m)=machine.as_ref(){
+                if !m.online{p{role:"status","设备离线，提交后自动重扫"}}
                 if replace{p{"当前登记　{stock_name(m)}"}p{strong{"请装入　{stock.name}"}}}
                 if m.model==Model::P0 {label{"链路" select{value:transport().map(Transport::label).unwrap_or("auto"),onchange:move|e|transport.set(match e.value().as_str(){"USB"=>Some(Transport::Usb),"BLE"=>Some(Transport::Ble),_=>None}),option{value:"auto","自动（优先 USB）"}option{"USB"}option{"BLE"}}}}
             }
@@ -258,10 +278,10 @@ pub fn Confirm(
             if !error().is_empty(){p{role:"alert","{error}"}}
             footer{class:"actions",button{onclick:move |_|on_close.call(()),"取消"}button{class:"primary",disabled:!ready||submitted(),onclick:move |_|{
                 if *submitted.peek(){return}
-                let Some(m)=machine.as_ref() else{return};
+                if machine.is_none() && !devices.peek().is_empty(){return;}
                 let Some(sheets)=pages.as_ref() else{return};
                 submitted.set(true);
-                match db::open().and_then(|mut c|enqueue(&mut c,&d.read(),m,sheets,&levels.read(),transport())){
+                match db::open().and_then(|mut c|enqueue(&mut c,&d.read(),machine.as_ref(),sheets,&levels.read(),transport())){
                     Ok(id)=>on_submit.call(id),Err(e)=>{error.set(e);submitted.set(false);}
                 }
             },"{action}"}}
@@ -272,7 +292,8 @@ pub fn Confirm(
 pub fn progress(id: &str) -> Result<(String, usize, usize, String)> {
     db::open()?
         .query_row(
-            "select phase,done,total,reason from jobs where id=?",
+            "select phase,done,total,case when phase='finished' and a.received=a.token then a.link || ' · ' || j.reason || ' · 回执 ' || printf('%04X',a.received) else j.reason end
+             from jobs j left join attempts a on a.id=(select max(id) from attempts where job=j.id and page=j.done) where j.id=?",
             [id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
@@ -323,6 +344,7 @@ mod tests {
         let mut m = machine(&mut c, "A", &media);
         c.execute("update machines set media=null", []).unwrap();
         let d = Draft {
+            model: Model::P0,
             title: "料号".into(),
             media: media.clone(),
             proof: false,
@@ -343,14 +365,14 @@ mod tests {
             },
         ];
         let mut levels = BTreeMap::from([(1, 5)]);
-        assert!(enqueue(&mut c, &d, &m, &pages, &levels, None).is_err());
+        assert!(enqueue(&mut c, &d, Some(&m), &pages, &levels, None).is_err());
         m.media = None;
         levels.clear();
-        assert!(enqueue(&mut c, &d, &m, &pages, &levels, None).is_err());
+        assert!(enqueue(&mut c, &d, Some(&m), &pages, &levels, None).is_err());
         assert_eq!(db::jobs(&c).unwrap().len(), 0);
         assert_eq!(db::machines(&c).unwrap()[0].media, None);
         levels.insert(1, 5);
-        let id = enqueue(&mut c, &d, &m, &pages, &levels, Some(Transport::Ble)).unwrap();
+        let id = enqueue(&mut c, &d, Some(&m), &pages, &levels, Some(Transport::Ble)).unwrap();
         let job = db::jobs(&c).unwrap().pop().unwrap();
         assert_eq!(
             (job.total, job.machine, job.phase.as_str()),

@@ -13,6 +13,7 @@ fn literal(s: &str) -> String {
 }
 fn field(kind: Kind, text: &str, size: u32) -> Field {
     Field {
+        detail_fields: Vec::new(),
         adaptive: false,
         id: Uuid::new_v4(),
         kind,

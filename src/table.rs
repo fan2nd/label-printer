@@ -158,6 +158,7 @@ fn attribute(key: &str) -> &str {
         "物料编码" | "物料编号" | "料号" | "itemnumber" | "itemcode" => "物料编码",
         "制造商" | "生产厂商" | "manufacturer" | "mfr" => "制造商",
         "品牌" | "brand" => "品牌",
+        "类型" | "器件类型" | "type" | "componenttype" => "类型",
         "备注" | "备注信息" | "note" | "notes" | "remark" | "remarks" => "备注",
         "阻值" | "电阻值" | "resistance" => "阻值",
         "容值" | "电容值" | "capacitance" => "容值",

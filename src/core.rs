@@ -33,6 +33,9 @@ fn default_stroke() -> u32 {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Field {
+    /// Optional second-line variables for a centered, auto-sized text block.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detail_fields: Vec<String>,
     #[serde(default)]
     pub adaptive: bool,
     #[serde(default = "uuid::Uuid::new_v4")]
@@ -258,6 +261,7 @@ impl Template {
             media: Media::default(),
             elements: vec![
                 Field {
+                    detail_fields: Vec::new(),
                     adaptive: false,
                     rotation: 0,
                     stroke_dots: 1,
@@ -275,6 +279,7 @@ impl Template {
                     h: 28,
                 },
                 Field {
+                    detail_fields: Vec::new(),
                     adaptive: false,
                     rotation: 0,
                     stroke_dots: 1,
@@ -292,6 +297,7 @@ impl Template {
                     h: 43,
                 },
                 Field {
+                    detail_fields: Vec::new(),
                     adaptive: false,
                     rotation: 0,
                     stroke_dots: 1,
@@ -429,6 +435,11 @@ pub fn variable_names(template: &Template) -> Vec<String> {
             }
             Ok(())
         });
+    }
+    for key in template.elements.iter().flat_map(|f| &f.detail_fields) {
+        if !names.contains(key) {
+            names.push(key.clone());
+        }
     }
     names
 }
@@ -613,7 +624,116 @@ impl Artwork {
         Ok(art)
     }
 
+    fn fitted_line(
+        field: &Field,
+        value: &str,
+        width: u32,
+        height: u32,
+        cap: u32,
+        index: usize,
+    ) -> Result<(Self, bool), String> {
+        let mut lo = 1;
+        let mut hi = cap;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            let (w, h) = TextInk::shape(value, mid, field.font_family.as_deref())?.size;
+            if w <= width && h <= height {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let mut line = field.clone();
+        line.detail_fields.clear();
+        line.text = "{line}".into();
+        line.font_size = Some(lo);
+        let row = Row::from([("line".into(), value.into())]);
+        let mut art = Self::unrotated(&line, &row, "", index)?;
+        // Even a line longer than the paper at one dot must stay inside its region.
+        if art.bounds.w > width || art.bounds.h > height {
+            let (w, h) = (art.bounds.w, art.bounds.h);
+            let scale = (width as f64 / w as f64).min(height as f64 / h as f64);
+            art.bounds.w = ((w as f64 * scale) as u32).max(1);
+            art.bounds.h = ((h as f64 * scale) as u32).max(1);
+            art.image = format!(
+                "<svg width='{}' height='{}' viewBox='0 0 {w} {h}'>{}</svg>",
+                art.bounds.w, art.bounds.h, art.image
+            );
+        }
+        Ok((art, lo < 12))
+    }
+
+    fn centered_text(field: &Field, row: &Row, serial: &str, index: usize) -> Result<Self, String> {
+        let title = materialize(&field.text, row, serial)?;
+        if title.trim().is_empty() {
+            return Err("请填写主文字。".into());
+        }
+        let detail = field
+            .detail_fields
+            .iter()
+            .filter_map(|k| row.get(k))
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .collect::<Vec<_>>()
+            .join("·");
+        let width = field.w.saturating_sub(2 * (field.w / 10)).max(1);
+        let height = field.h.saturating_sub(2 * (field.h / 10)).max(1);
+        let gap = if detail.is_empty() {
+            0
+        } else {
+            (height / 12).max(1)
+        };
+        let mut lines = Vec::new();
+        let mut secondary_height = 0;
+        let mut secondary = None;
+        if !detail.is_empty() {
+            let line = Self::fitted_line(
+                field,
+                &detail,
+                width,
+                (height / 3).max(1),
+                (field.text_size() / 2).max(1),
+                index,
+            )?;
+            secondary_height = line.0.bounds.h + gap;
+            secondary = Some(line);
+        }
+        lines.push(Self::fitted_line(
+            field,
+            &title,
+            width,
+            height.saturating_sub(secondary_height).max(1),
+            field.text_size(),
+            index,
+        )?);
+        lines.extend(secondary);
+        let total = lines.iter().map(|(line, _)| line.bounds.h).sum::<u32>() + gap;
+        let mut y = field.h.saturating_sub(total) / 2;
+        let mut image = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='{}' height='{}'>",
+            field.w, field.h
+        );
+        for (i, (line, small)) in lines.into_iter().enumerate() {
+            let x = field.w.saturating_sub(line.bounds.w) / 2;
+            write!(
+                image,
+                "<g data-small-line='{i}-{small}' transform='translate({x} {y})'>{}</g>",
+                line.image
+            )
+            .unwrap();
+            y += line.bounds.h + gap;
+        }
+        image.push_str("</svg>");
+        Ok(Self {
+            bounds: field.clone(),
+            image,
+        })
+    }
+
     fn unrotated(field: &Field, row: &Row, serial: &str, index: usize) -> Result<Self, String> {
+        if field.kind == Kind::Text && !field.detail_fields.is_empty() {
+            return Self::centered_text(field, row, serial, index);
+        }
         if field.kind == Kind::Image {
             let picture = field.picture.as_ref().ok_or("缺少图片数据。")?;
             return Ok(Self {
@@ -1090,6 +1210,7 @@ mod tests {
             name: "test".into(),
             media: Media::default(),
             elements: vec![Field {
+                detail_fields: Vec::new(),
                 adaptive: false,
                 rotation: 0,
                 stroke_dots: 1,

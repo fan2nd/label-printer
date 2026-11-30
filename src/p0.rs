@@ -22,7 +22,7 @@ fn frame(op: u8, args: &[u8]) -> Vec<u8> {
     data.push(!data[1..].iter().copied().fold(0u8, u8::wrapping_add));
     data
 }
-fn commands(pixels: &[u8], token: u16) -> Result<Vec<Vec<u8>>> {
+pub(crate) fn commands(pixels: &[u8], token: u16) -> Result<Vec<Vec<u8>>> {
     let rows = pixels.len() / 12;
     if pixels.len() % 12 != 0 || !matches!(rows, 176 | 240) {
         return Err("P0 点阵与纸型不符".into());
@@ -145,7 +145,13 @@ impl Printer {
             Link::Ble { p, .. } => p.is_connected().await.unwrap_or(false),
         }
     }
-    pub async fn status(&mut self) -> Result<Receipt> {
+}
+pub(crate) trait PageLink {
+    async fn status(&mut self) -> Result<Receipt>;
+    async fn send(&mut self, cmds: Vec<Vec<u8>>) -> Result<()>;
+}
+impl PageLink for Printer {
+    async fn status(&mut self) -> Result<Receipt> {
         let data = match &mut self.link {
             Link::Hid(h) => {
                 let h = h.clone();
@@ -174,8 +180,7 @@ impl Printer {
         };
         Receipt::parse(&data)
     }
-    pub async fn send(&mut self, pixels: &[u8], token: u16) -> Result<()> {
-        let cmds = commands(pixels, token)?;
+    async fn send(&mut self, cmds: Vec<Vec<u8>>) -> Result<()> {
         match &self.link {
             Link::Hid(h) => {
                 let h = h.clone();

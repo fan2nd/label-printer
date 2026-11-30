@@ -38,6 +38,10 @@ impl Transport {
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub job_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<Model>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<String>,
     #[serde(default = "default_sequence")]
     pub sequence: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -127,8 +131,9 @@ pub fn run() -> Result<()> {
     let runtime = tokio::runtime::Runtime::new().map_err(err)?;
     tokio::task::LocalSet::new().block_on(&runtime, async {
         let devices = discovery::Devices::default();
-        tokio::task::spawn_local(discovery::ble(devices.clone()));
-        tokio::task::spawn_local(discovery::usb(devices.clone()));
+        let scans = discovery::Scans::default();
+        tokio::task::spawn_local(discovery::ble(devices.clone(), scans.ble.clone()));
+        tokio::task::spawn_local(discovery::usb(devices.clone(), scans.usb.clone()));
         std::thread::spawn(|| {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -136,7 +141,7 @@ pub fn run() -> Result<()> {
                 .unwrap()
                 .block_on(mqtt::listen())
         });
-        worker::schedule(devices).await
+        worker::schedule(devices, scans).await
     })
 }
 pub fn ready_id(model: Model, usb: bool, port: Option<&str>) -> Result<Option<db::Machine>> {
@@ -355,6 +360,8 @@ impl Client {
             ));
         }
         let r = Request {
+            model: None,
+            port: None,
             transport: self.transport,
             job_id: id,
             sequence: default_sequence(),

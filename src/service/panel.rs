@@ -18,6 +18,9 @@ fn page_status(job: &Job, page: usize) -> String {
     if let Some(a) = job.attempts.iter().rev().find(|a| a.page == page) {
         return format!("{} · {}", a.link, a.status);
     }
+    if matches!(job.phase.as_str(), "queued" | "ready") && !job.reason.is_empty() {
+        return job.reason.clone();
+    }
     if job.phase == "queued" {
         if let Some(t) = job.request.transport {
             return format!("— · 等待 {} 或装纸", t.label());
@@ -167,7 +170,7 @@ pub fn Center(
                 {let links=db::open().and_then(|c|{let mut s=c.prepare("select key from endpoints where machine=? and online order by usb desc").map_err(err)?;let ks=s.query_map([&id],|r|r.get::<_,String>(0)).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;Ok(ks)}).unwrap_or_default();let text=links.iter().map(|k|if k.starts_with("ble:"){"蓝牙"}else{"USB"}).collect::<Vec<_>>().join(" · ");rsx!{span{"{m.model.name()}　{text}"}}}
                 if let Ok(Some(code))=db::open().and_then(|c|mqtt::read(&c,&format!("rfid:{id}"))){span{"耗材编码　{code}"}}
                 label{"工位" input{value:"{alias}",oninput:move|e|alias.set(e.value())}}
-                label{"已装纸型" select{value:"{stock}",onchange:move|e|stock.set(e.value()),option{value:"","请选择"}for s in stocks.iter().filter(|s|m.model.supports(s)){option{value:"{s.id}","{s.name}"}}}}
+                label{"已装纸型" select{value:"{stock}",onchange:move|e|stock.set(e.value()),option{value:"","请选择"}for s in stocks.iter().filter(|s|m.model.offers(s)){option{value:"{s.id}","{s.name}"}}}}
                 label{"纸材" input{value:"{material}",oninput:move|e|material.set(e.value())}}
                 {let waiting=all_jobs.iter().filter(|j|j.phase=="queued"&&j.request.device.is_none_or(|d|d.to_string()==id)&&j.request.media.is_none_or(|v|v.to_string()==stock())&&(j.request.material.is_empty()||j.request.material==material())).count();rsx!{span{"匹配的等待任务 · {waiting}"}}}
                 div{class:"actions",button{onclick:move |_|{let r=(||{let c=db::open()?;set_stock(&c,&save_id,stock().parse().map_err(|_|"请选择纸型")?,&material())?;c.execute("update machines set alias=? where id=?",params![alias(),save_id]).map_err(err)?;Ok(())})();if r.is_ok(){selected.set(String::new())}diagnose(r)},"保存装纸"}

@@ -126,6 +126,7 @@ mod tests {
     use super::*;
     fn field(kind: Kind) -> Field {
         Field {
+            detail_fields: Vec::new(),
             adaptive: false,
             rotation: 0,
             stroke_dots: 1,
