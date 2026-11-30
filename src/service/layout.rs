@@ -106,6 +106,42 @@ fn place(
     Ok(false)
 }
 fn flow(r: &Request, m: &Media, model: Model, size: u32, split: bool) -> Result<Vec<Template>> {
+    let sheet = m.canvas_size();
+    let turns = model.reading_turns(sheet);
+    if turns == 0 || r.template.is_some() {
+        return flow_in_frame(r, m, model, size, split);
+    }
+    // Auto-place in reading coordinates; fixed template elements already use paper coordinates.
+    let mut view = m.clone();
+    std::mem::swap(
+        &mut view.printable_width_dots,
+        &mut view.printable_length_dots,
+    );
+    std::mem::swap(&mut view.width_mm, &mut view.length_mm);
+    view.cut = m.effective_cut().clone();
+    for rect in &mut view.cut.regions_dots {
+        let [x, y, w, h] = *rect;
+        *rect = [sheet.1 - y - h, x, h, w];
+    }
+    let mut pages = flow_in_frame(r, &view, model, size, split)?;
+    for page in &mut pages {
+        page.media = m.clone();
+        for f in &mut page.elements {
+            let bounds = core::editor_art(f, &r.fields, &r.sequence, 0)?
+                .0
+                .footprint();
+            crate::editor::place_in_view(f, sheet, turns, (f.x, f.y), bounds, 0);
+        }
+    }
+    Ok(pages)
+}
+fn flow_in_frame(
+    r: &Request,
+    m: &Media,
+    model: Model,
+    size: u32,
+    split: bool,
+) -> Result<Vec<Template>> {
     let empty = Template {
         media: m.clone(),
         ..Default::default()
@@ -292,6 +328,48 @@ pub fn prepare(r: &Request, m: &Media, model: Model, device: &str) -> Result<Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_content_reads_upright_on_the_physical_feed_rows() {
+        use base64::Engine;
+        for (model, arrow) in [(Model::P2, "↑"), (Model::P0, "←")] {
+            let media = Media::for_model(model);
+            let mut view = media.clone();
+            if model == Model::P2 {
+                std::mem::swap(&mut view.width_mm, &mut view.length_mm);
+                std::mem::swap(
+                    &mut view.printable_width_dots,
+                    &mut view.printable_length_dots,
+                );
+            }
+            let request:Request=serde_json::from_value(serde_json::json!({"job_id":Uuid::new_v4(),"density":1,"barcode":"AB","qr":"right"})).unwrap();
+            let page = prepare(&request, &media, model, "").unwrap().remove(0);
+            let (url, direction) = crate::raster::reading_preview(page.preview, model).unwrap();
+            assert_eq!(direction, arrow);
+            let decode = |s: &str| {
+                let png = base64::engine::general_purpose::STANDARD
+                    .decode(s.split_once(',').unwrap().1)
+                    .unwrap();
+                image::load_from_memory(&png).unwrap().to_luma8()
+            };
+            let planned = flow_in_frame(&request, &view, model, 22, false)
+                .unwrap()
+                .remove(0);
+            let svg = core::render_svg(&planned, &request.fields, &request.sequence).unwrap();
+            let expected = crate::raster::stock_preview_png(&svg, &view).unwrap();
+            assert_eq!(decode(&url), decode(&expected));
+            // The top of a P2 reading preview is the first emitted row, with bits left-to-right.
+            if model == Model::P2 {
+                let img = decode(&url);
+                let head = model.head_dots().unwrap();
+                let margin = (head - img.width()) / 2;
+                for (x, y, pixel) in img.enumerate_pixels() {
+                    let bit = x + margin;
+                    let byte = page.pixels[(y * head.div_ceil(8) + bit / 8) as usize];
+                    assert_eq!(pixel[0] == 0, byte & (0x80 >> (bit % 8)) != 0);
+                }
+            }
+        }
+    }
     #[test]
     fn pagination_is_opt_in_and_keeps_every_field() {
         let m = Media::for_model(Model::N1);

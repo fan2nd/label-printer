@@ -275,7 +275,7 @@ impl Args {
                 use base64::Engine;
                 let r: Request =
                     serde_json::from_slice(&std::fs::read(file).map_err(err)?).map_err(err)?;
-                let pages = preview(&c, &r)?;
+                let (_, _, pages) = preview(&c, &r)?;
                 let p = pages
                     .get(page.checked_sub(1).ok_or("页码从1开始")?)
                     .ok_or("页码超出范围")?;
@@ -310,7 +310,7 @@ fn set_stock(c: &rusqlite::Connection, id: &str, media: Uuid, material: &str) ->
     .map_err(err)?;
     Ok(())
 }
-fn preview(c: &rusqlite::Connection, r: &Request) -> Result<Vec<layout::Page>> {
+fn preview(c: &rusqlite::Connection, r: &Request) -> Result<(Media, Model, Vec<layout::Page>)> {
     let machines = db::machines(c)?;
     let target = machines
         .iter()
@@ -326,6 +326,7 @@ fn preview(c: &rusqlite::Connection, r: &Request) -> Result<Vec<layout::Page>> {
         .ok_or("未知纸型")?;
     let model = target
         .map(|m| m.model)
+        .or(r.model)
         .or_else(|| {
             crate::core::builtin_media()
                 .iter()
@@ -333,12 +334,16 @@ fn preview(c: &rusqlite::Connection, r: &Request) -> Result<Vec<layout::Page>> {
                 .map(|s| s.0)
         })
         .unwrap_or(Model::P2);
-    layout::prepare(
+    let mut pages = layout::prepare(
         r,
         &stock,
         model,
         target.map(|m| m.id.as_str()).unwrap_or(""),
-    )
+    )?;
+    for page in &mut pages {
+        page.preview = crate::raster::reading_preview(std::mem::take(&mut page.preview), model)?.0;
+    }
+    Ok((stock, model, pages))
 }
 pub struct Client {
     pub transport: Option<Transport>,

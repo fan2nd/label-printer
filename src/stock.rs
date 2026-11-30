@@ -20,6 +20,14 @@ pub enum Model {
 }
 
 impl Model {
+    /// Clockwise quarter-turns from paper coordinates (first feed row at left) to reading view.
+    pub fn reading_turns(self, (along, across): (u32, u32)) -> u8 {
+        match self {
+            Self::P2 => 1,
+            Self::P0 => 0,
+            Self::N1 => u8::from(across > along),
+        }
+    }
     pub fn head_dots(self) -> Option<u32> {
         match self {
             Self::N1 => Some(N1_HEAD_DOTS),
@@ -27,6 +35,10 @@ impl Model {
             Self::P0 => Some(96),
         }
     }
+}
+
+pub fn feed_arrow(turns: u8) -> &'static str {
+    ["←", "↑", "→", "↓"][usize::from(turns % 4)]
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]

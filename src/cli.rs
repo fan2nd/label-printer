@@ -132,7 +132,7 @@ impl Content {
                     })
                     .ok_or("未知纸张规格，请用 media 查看。")?;
                 row.insert("内容".into(), value);
-                Template {
+                let mut t = Template {
                     id: uuid::Uuid::new_v4(),
                     name: "CLI".into(),
                     media: stock.1.clone(),
@@ -154,7 +154,19 @@ impl Content {
                         module_size: None,
                         picture: None,
                     }],
-                }
+                };
+                let sheet = t.media.canvas_size();
+                let f = &mut t.elements[0];
+                let size = core::editor_art(f, &row, "0001", 0)?.0.footprint();
+                crate::editor::place_in_view(
+                    f,
+                    sheet,
+                    model.reading_turns(sheet),
+                    (12, 8),
+                    size,
+                    0,
+                );
+                t
             }
             (None, Some(path), None) => storage::import_template(&path)?,
             (None, None, Some(name)) => {
@@ -223,7 +235,7 @@ pub fn run() -> Result<(), String> {
             content,
         } => {
             let (svg, media) = content.render(model)?;
-            let url = model.preview_png(&svg, &media)?;
+            let (url, _) = crate::raster::reading_preview(model.preview_png(&svg, &media)?, model)?;
             let png = STANDARD
                 .decode(
                     url.strip_prefix("data:image/png;base64,")

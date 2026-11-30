@@ -248,6 +248,7 @@ pub fn Confirm(
     });
     let (w, h) = stock.canvas_size();
     let (vw, vh) = if draft.turns % 2 == 1 { (h, w) } else { (w, h) };
+    let arrow = crate::stock::feed_arrow(draft.turns);
     let transform = match draft.turns {
         1 => format!("translate({h} 0) rotate(90)"),
         2 => format!("translate({w} {h}) rotate(180)"),
@@ -269,7 +270,7 @@ pub fn Confirm(
             }
             if machine.is_some() && result.is_none(){p{role:"status","正在生成打印点阵…"}}
             if let Some(sheets)=pages.as_ref(){
-                svg{class:"manual-proof",view_box:"0 0 {vw} {vh}",role:"img","aria-label":"实际打印点阵", image{href:"{sheets[idx].preview}",width:"{w}",height:"{h}",transform:"{transform}"}}
+                span{class:"muted","出纸 {arrow}"} svg{class:"manual-proof",view_box:"0 0 {vw} {vh}",role:"img","aria-label":"实际打印点阵", image{href:"{sheets[idx].preview}",width:"{w}",height:"{h}",transform:"{transform}"}}
                 if !draft.proof{div{class:"actions",button{disabled:idx==0,onclick:move |_|index.set(idx-1),"上一条"}span{"{idx+1}/{n} 条 × {draft.copies} 份"}button{disabled:idx+1>=n,onclick:move |_|index.set(idx+1),"下一条"}}}
                 if let Err(reason)=&sheets[idx].level{label{"本条浓度 · {reason}" select{value:levels.read().get(&idx).copied().unwrap_or(0).to_string(),onchange:move|e|{if let Ok(l @ 1..=15)=e.value().parse::<u8>(){levels.write().insert(idx,l);}else{levels.write().remove(&idx);}},option{value:"0","请选择"}for l in 1..=15{option{value:"{l}","{l}"}}}}}
                 if !ready && n>1{ {let missing=sheets.iter().enumerate().filter(|(i,s)|s.level.is_err()&&!levels.read().contains_key(i)).map(|(i,_)|i).collect::<Vec<_>>();let first=missing[0];rsx!{div{class:"actions",button{onclick:move |_|index.set(first),"{missing.len()} 条待选浓度"}if let Some(level)=levels.read().get(&idx).copied(){button{onclick:move |_|{for &i in &missing{levels.write().insert(i,level);}},"应用到其余待选条目"}}}}} }

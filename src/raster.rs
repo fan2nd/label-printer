@@ -264,6 +264,38 @@ pub fn preview_png(packed: &[u8], media: &Media, head_dots: u32) -> Result<Strin
     grayscale_png(along, across, depth, &pixels)
 }
 
+/// Queue previews are stored in paper coordinates, including those from older releases.
+pub(crate) fn reading_preview(
+    url: String,
+    model: crate::stock::Model,
+) -> Result<(String, &'static str), String> {
+    use image::GenericImageView;
+    let bytes = STANDARD
+        .decode(
+            url.strip_prefix("data:image/png;base64,")
+                .ok_or("缺少点阵图像")?,
+        )
+        .map_err(|e| e.to_string())?;
+    let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    let turns = model.reading_turns(img.dimensions());
+    let arrow = crate::stock::feed_arrow(turns);
+    if turns == 0 {
+        return Ok((url, arrow));
+    }
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.rotate90()
+        .write_to(&mut out, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok((
+        format!(
+            "data:image/png;base64,{}",
+            STANDARD.encode(out.into_inner())
+        ),
+        arrow,
+    ))
+}
+
 pub(crate) fn grayscale_png(
     width: u32,
     height: u32,

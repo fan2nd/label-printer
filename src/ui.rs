@@ -455,7 +455,8 @@ pub fn App() -> Element {
     } = media.clone();
     let w = printable_length_dots.clamp(1, core::MAX_MEDIA_LENGTH_DOTS);
     let h = printable_width_dots.clamp(1, core::MAX_MEDIA_WIDTH_DOTS);
-    let turns = (u8::from(h > w) + view_turns()) % 4;
+    let turns = (model.reading_turns((w, h)) + view_turns()) % 4;
+    let arrow = crate::stock::feed_arrow(turns);
     let angle = u16::from(turns) * 90;
     let (view_w, view_h) = if turns % 2 == 1 { (h, w) } else { (w, h) };
     let view_ratio = f64::from(view_w) / f64::from(view_h);
@@ -581,6 +582,9 @@ pub fn App() -> Element {
         .unwrap_or_default();
 
     let mut select_device_media = move |model: Model, loaded: Option<&str>| {
+        if model != *selected_model.peek() {
+            view_turns.set(0);
+        }
         selected_model.set(model);
         if model.offers(&template.peek().media) {
             return;
@@ -911,11 +915,11 @@ pub fn App() -> Element {
 
                         if model==Model::P2 && p2_density()==0 {span {class:"muted",title:current_level().err().unwrap_or_default(),match current_level(){Ok(l)=>rsx!{"本页浓度 {l}"},Err(_)=>rsx!{"本页需手选"}}}}
                         div { class:"actions",
-                            button { r#type:"button", title:"顺时针旋转编辑视图 90°", onclick:move |_| view_turns.set((view_turns() + 1) % 4), "旋转视图 · {angle}°" }
+                            button { r#type:"button", title:"顺时针旋转编辑视图 90°", onclick:move |_| view_turns.set((view_turns() + 1) % 4), "出纸 {arrow} · 旋转" }
                         button{disabled:is_busy || !supported_media,onclick:move |_|{
                             let t=template();let row=batch_rows.read().as_ref().ok().and_then(|v|v.get(current_page)).cloned().unwrap_or_default();
                             let seq=Sequence{start:start(),step:step(),pad:pad()}.at(current_page).unwrap_or_default();
-                            auto_preview.set(Some(crate::service::Request{model:None,port:None,transport:None,job_id:uuid::Uuid::new_v4(),sequence:seq,device:device_key().parse().ok(),media:Some(t.media.id),material:String::new(),title:t.name.clone(),fields:row,qr:None,barcode:None,image:None,template:Some(t),allow_split:false,copies:1,density:(model==Model::P2 && p2_density()>0).then_some(p2_density()),raster:None}));
+                            auto_preview.set(Some(crate::service::Request{model:Some(model),port:None,transport:None,job_id:uuid::Uuid::new_v4(),sequence:seq,device:device_key().parse().ok(),media:Some(t.media.id),material:String::new(),title:t.name.clone(),fields:row,qr:None,barcode:None,image:None,template:Some(t),allow_split:false,copies:1,density:(model==Model::P2 && p2_density()>0).then_some(p2_density()),raster:None}));
                         },"自动排版"}
                         button { r#type:"button", disabled:!can_print || invalid_page, onclick:move |_| {open_manual(PrintScope::Current(current_page))}, "试打当前页" }
                         }

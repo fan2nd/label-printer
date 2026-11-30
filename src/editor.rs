@@ -15,6 +15,17 @@ pub fn insert_in_view(item: &mut Field, sheet: (u32, u32), turns: u8, offset: u3
     let (sw, sh) = if turns % 2 == 0 { sheet } else { (h, w) };
     let x = i64::from(offset.min(sw.saturating_sub(size.0)));
     let y = i64::from(offset.min(sh.saturating_sub(size.1)));
+    place_in_view(item, sheet, turns, (x, y), size, shift);
+}
+
+pub fn place_in_view(
+    item: &mut Field,
+    (w, h): (u32, u32),
+    turns: u8,
+    (x, y): (i64, i64),
+    size: (u32, u32),
+    shift: u32,
+) {
     let right = x + i64::from(size.0);
     let bottom = y + i64::from(size.1);
     let (px, py) = match turns {

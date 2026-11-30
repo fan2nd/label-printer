@@ -183,6 +183,8 @@ pub fn Center(
         }}else if let Some(j)=j{ div{class:"fleet-detail",
             {let id=j.id.clone();let current=index().min(j.total.saturating_sub(1));
             let img={db::open().ok().and_then(|c|c.query_row("select preview from pages where job=?1 and n=?2 % (select count(*) from pages where job=?1)",params![id,current],|r|r.get::<_,String>(0)).ok())};
+            let model=list.iter().find(|m|Some(&m.id)==j.machine.as_ref()).map(|m|m.model).or(j.request.model);
+            let img=img.and_then(|url|match model {Some(m)=>crate::raster::reading_preview(url,m).ok(),None=>Some((url,"←"))});
             let n=j.total; let summary=page_status(&j,current+1); let requested=j.request.transport.map(Transport::label).unwrap_or("自动");
             let resolve=move |act:&str|diagnose(db::open().and_then(|mut c|db::resume_page(&mut c,&id,act,Some(current+1))));
             let mut next=resolve.clone();let mut retry=resolve;
@@ -193,7 +195,7 @@ pub fn Center(
                 if j.attempts.iter().filter(|a|a.page==current+1).count()>1 {
                     select{"aria-label":"本张发送记录",for a in j.attempts.iter().filter(|a|a.page==current+1).rev(){option{"{a.link} · {a.status} · {a.token:04X}"}}}
                 }
-                if let Some(img)=img{img{class:"fleet-preview",src:img,alt:"打印点阵预览"}}
+                if let Some((img,arrow))=img{span{"出纸 {arrow}"} img{class:"fleet-preview",src:img,alt:"打印点阵预览"}}
                 if n>0{div{class:"actions",button{disabled:index()==0,onclick:move |_|index.set(index()-1),"上一张"}span{"{index()+1} / {n}"}button{disabled:index()+1>=n,onclick:move |_|index.set(index()+1),"下一张"}}}
                 if j.phase=="uncertain" && current==j.done{div{class:"actions",button{onclick:move |_|next("printed"),"第 {j.done+1} 张已出，继续"}button{onclick:move |_|retry("reprint"),"补打第 {j.done+1} 张后继续"}}}
                 if j.phase=="held"{
@@ -240,13 +242,9 @@ pub fn Review(
         r.fields.get(&key).cloned().unwrap_or_default()
     };
     let result = plan.read();
-    let m = media_list()
-        .unwrap_or_default()
-        .into_iter()
-        .find(|m| Some(m.id) == r.media);
     rsx! {section{class:"fleet",
         header{h2{"自动排版预览"}button{onclick:move |_|on_close.call(()),"返回"}}
-        if let Some(m)=m{span{"{m.width_mm} × {m.length_mm} mm · 走纸 →"}}
+        if let Ok((m,model,_))=&*result{span{"{m.width_mm} × {m.length_mm} mm · 出纸 {crate::stock::feed_arrow(model.reading_turns(m.canvas_size()))}"}}
         if editable{
             label{"修改本次内容" select{value:"{key}",onchange:move|e|field.set(e.value()),option{value:"","标题"}for name in r.fields.keys(){option{value:"{name}","{name}"}}}}
             input{"aria-label":"字段内容",value:"{value}",oninput:move|e|{if key.is_empty(){draft.write().title=e.value()}else{draft.write().fields.insert(key.clone(),e.value());}page.set(0)}}
@@ -254,7 +252,7 @@ pub fn Review(
         div{class:"actions",label{"链路" select{value:r.transport.map(Transport::label).unwrap_or("auto"),onchange:move|e|draft.write().transport=match e.value().as_str(){"USB"=>Some(Transport::Usb),"BLE"=>Some(Transport::Ble),_=>None},option{value:"auto","自动（优先 USB）"}option{value:"USB","USB"}option{value:"BLE","BLE"}}}label{"允许拆张" input{type:"checkbox",checked:r.allow_split,onchange:move|e|{draft.write().allow_split=e.checked();page.set(0)}}}
             label{"浓度" select{value:r.density.unwrap_or(0).to_string(),onchange:move|e|draft.write().density=e.value().parse::<u8>().ok().filter(|v|*v>0),option{value:"0","随设备"}for n in 1..=15{option{value:"{n}","{n}"}}}}}
         match &*result{
-            Ok(pages)=>{let n=pages.len();let i=page().min(n-1);let p=&pages[i];
+            Ok((_,_,pages))=>{let n=pages.len();let i=page().min(n-1);let p=&pages[i];
             rsx!{img{class:"fleet-preview",src:"{p.preview}",alt:"当前物理页打印点阵"}
                 div{class:"actions",button{disabled:i==0,onclick:move |_|page.set(i-1),"上一张"}span{"{i+1} / {n}"}button{disabled:i+1>=n,onclick:move |_|page.set(i+1),"下一张"}button{onclick:move |_|details.toggle(),"字号与换行"}}
                 if details(){select{"aria-label":"各行实际字号",for line in p.changes.split("　"){option{"{line}"}}}}
