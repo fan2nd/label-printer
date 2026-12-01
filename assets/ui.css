@@ -243,3 +243,38 @@ dialog.native-dialog {position:fixed; inset:0; margin:auto; height:max-content; 
   .inspector .numeric {grid-template-columns:repeat(4,minmax(0,1fr))}
   .inspector {border-top:0}
 }
+
+.layout-picker{position:relative;display:inline-flex;min-width:0}
+.layout-popover{position:absolute;right:0;top:calc(100% + 4px);z-index:9;display:grid;gap:var(--s2);width:min(250px,70vw);padding:var(--s3);background:var(--surface);border:1px solid var(--control);border-radius:var(--radius);box-shadow:0 2px 8px #17233829}
+.layout-popover .range-numbers{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--s2)}
+.layout-popover label{display:grid;grid-template-columns:1fr;min-width:0}
+.layout-popover .actions,.break-footer{justify-content:flex-end}
+.layout-popover input{width:100%;min-width:0}
+.print-area-guide{position:absolute;outline:1px dashed var(--control);outline-offset:-1px;pointer-events:none;z-index:1}
+.break-editor{display:grid;gap:var(--s1);padding:var(--s2);border:1px solid var(--line);border-radius:var(--radius);background:var(--surface)}
+.break-title,.break-footer{display:flex;align-items:center;gap:var(--s2);flex-wrap:wrap}
+.break-title{justify-content:space-between}
+.break-letters{display:flex;align-items:center;flex-wrap:wrap;gap:0;font:600 1rem/1.4 monospace}
+.break-letters .break-gap{height:24px;min-height:24px;padding:0;width:12px;min-width:0;line-height:1;border:0;color:var(--control);background:transparent}
+.break-gap[aria-pressed=true]{color:var(--blue);font-weight:bold}
+.break-footer label{display:inline-flex;align-items:center;gap:var(--s1);margin-right:auto}
+.break-footer input{min-height:0}
+.break-hit{fill:transparent;cursor:text}
+.break-hit:hover,.break-hit:focus{stroke:var(--blue);stroke-width:1;outline:0}
+.editor:has(.break-editor){grid-template-rows:auto minmax(0,1fr) auto}
+@media(max-width:680px){
+  .app:has(.workspace[data-pane="画布"]){height:100dvh;grid-template-rows:auto minmax(0,1fr)}
+  .workspace[data-pane="画布"] > .editor{min-height:0;grid-template-rows:auto minmax(0,1fr)}
+  .workspace[data-pane="画布"] > .editor:has(.break-editor){grid-template-rows:auto minmax(0,1fr) auto}
+  .editor .preview,.editor .preview-layout{min-height:0}
+  .editor .preview-controls,.editor .pager{gap:var(--s1)}
+}
+.canvas-breaks{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.dot-gap{pointer-events:all;cursor:text;fill:transparent}
+.dot-gap:hover,.dot-gap:focus{fill:#1d4ed830;outline:0}
+.gap-mark{pointer-events:none;stroke:var(--blue);stroke-width:1;vector-effect:non-scaling-stroke}
+
+.area-outline{display:none;pointer-events:none;fill:none;stroke:var(--control);stroke-width:1;stroke-dasharray:3 2;vector-effect:non-scaling-stroke}
+.manual-print:has(.layout-popover) .area-outline,.fleet:has(.layout-popover) .area-outline{display:block}
+.editor:not(:has(.layout-popover)) .print-area-guide{display:none}
+.editor .layout-popover,.fleet .layout-popover{left:0;right:auto}

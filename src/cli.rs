@@ -1,5 +1,5 @@
 use crate::{
-    core::{self, Field, Kind, Row, Template},
+    core::{self, Row},
     device::Model,
     storage,
 };
@@ -76,7 +76,10 @@ pub(crate) enum Transport {
 #[derive(Args)]
 #[command(group(clap::ArgGroup::new("source").required(true).args(["text","template","saved"])))]
 pub(crate) struct Content {
-    /// 打印单行原文
+    /// 指定阅读方向上的打印范围，例如 full、left=18 或 x,y,width,height（毫米）
+    #[arg(long)]
+    area: Option<crate::area::PrintArea>,
+    /// 打印原文
     #[arg(long, conflicts_with_all = ["set","seq"])]
     text: Option<String>,
     /// 读取桌面端导出的 JSON 模板
@@ -105,8 +108,12 @@ fn parse_binding(pair: &str) -> Result<(String, String), String> {
 }
 
 impl Content {
-    pub(crate) fn render(self, model: Model) -> Result<(String, core::Media), String> {
+    pub(crate) fn render(
+        self,
+        model: Model,
+    ) -> Result<(String, core::Media, crate::area::PrintArea), String> {
         let Self {
+            area,
             text,
             template: template_path,
             saved: saved_name,
@@ -120,7 +127,7 @@ impl Content {
                 return Err(format!("字段 {key} 重复。"));
             }
         }
-        let template = match (text, template_path, saved_name) {
+        let mut template = match (text, template_path, saved_name) {
             (Some(value), None, None) => {
                 let stock = core::builtin_media()
                     .iter()
@@ -131,42 +138,9 @@ impl Content {
                             })
                     })
                     .ok_or("未知纸张规格，请用 media 查看。")?;
-                row.insert("内容".into(), value);
-                let mut t = Template {
-                    id: uuid::Uuid::new_v4(),
-                    name: "CLI".into(),
-                    media: stock.1.clone(),
-                    elements: vec![Field {
-                        detail_fields: Vec::new(),
-                        adaptive: false,
-                        id: uuid::Uuid::new_v4(),
-                        kind: Kind::Text,
-                        text: "{内容}".into(),
-                        x: 12,
-                        y: 8,
-                        w: 1,
-                        h: 1,
-                        font_family: None,
-                        font_size: Some(22),
-                        rotation: 0,
-                        stroke_dots: 1,
-                        filled: false,
-                        module_size: None,
-                        picture: None,
-                    }],
-                };
-                let sheet = t.media.canvas_size();
-                let f = &mut t.elements[0];
-                let size = core::editor_art(f, &row, "0001", 0)?.0.footprint();
-                crate::editor::place_in_view(
-                    f,
-                    sheet,
-                    model.reading_turns(sheet),
-                    (12, 8),
-                    size,
-                    0,
-                );
-                t
+                let region = area.unwrap_or_default();
+                let svg = crate::service::layout::single_text_svg(&value, &stock.1, model, region)?;
+                return Ok((svg, stock.1.clone(), region));
             }
             (None, Some(path), None) => storage::import_template(&path)?,
             (None, None, Some(name)) => {
@@ -184,11 +158,14 @@ impl Content {
             }
             _ => return Err("请选择 --text、--template 或 --saved 作为唯一内容来源。".into()),
         };
+        if let Some(region) = area {
+            template.set_print_area(region, model)?;
+        }
         if !model.supports(&template.media) {
             return Err("模板的标签规格与机型不匹配。".into());
         }
         let svg = core::render_svg(&template, &row, seq.as_deref().unwrap_or("0001"))?;
-        Ok((svg, template.media))
+        Ok((svg, template.media, template.area))
     }
 }
 
@@ -234,8 +211,9 @@ pub fn run() -> Result<(), String> {
             output,
             content,
         } => {
-            let (svg, media) = content.render(model)?;
-            let (url, _) = crate::raster::reading_preview(model.preview_png(&svg, &media)?, model)?;
+            let (svg, media, area) = content.render(model)?;
+            let (url, _) =
+                crate::raster::reading_preview(model.preview_in_area(&svg, &media, area)?, model)?;
             let png = STANDARD
                 .decode(
                     url.strip_prefix("data:image/png;base64,")
@@ -252,7 +230,7 @@ pub fn run() -> Result<(), String> {
             profile,
             content,
         } => {
-            let (svg, media) = content.render(model)?;
+            let (svg, media, area) = content.render(model)?;
             if (density.is_some() || profile.is_some()) && model != Model::P2 {
                 return Err("--density 仅适用于 P2。".into());
             }
@@ -262,7 +240,7 @@ pub fn run() -> Result<(), String> {
                 | (Model::P0 | Model::N1 | Model::P2, Transport::Ble, false) => (),
                 _ => return Err("机型、连接方式和端口组合不匹配，请查看 --help。".into()),
             }
-            let page = model.rasterize(&svg, &media)?;
+            let page = model.rasterize_in_area(&svg, &media, area)?;
             let level = match (density, profile) {
                 (Some(l), _) => l,
                 (None, Some(id)) => crate::quality::recommend(
@@ -284,7 +262,7 @@ pub fn run() -> Result<(), String> {
                     let id=uuid::Uuid::new_v4();
                     let request:service::Request=serde_json::from_value(serde_json::json!({
                         "job_id":id,"model":model,"transport":if matches!(transport,Transport::Usb){"usb"}else{"ble"},
-                        "port":port,"media":media.id,"raster":page,"density":level
+                        "port":port,"media":media.id,"area":area,"raster":page,"density":level
                     })).map_err(|e| e.to_string())?;
                     db::submit(&mut db::open()?,&request)?;
                     println!("已入队 {id}");

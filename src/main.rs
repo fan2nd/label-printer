@@ -3,8 +3,10 @@
     windows_subsystem = "windows"
 )]
 
+mod area;
 #[cfg(feature = "ble")]
 mod ble_connection;
+mod breaks;
 #[cfg(feature = "desktop")]
 mod cli;
 mod core;
@@ -29,6 +31,7 @@ mod stock;
 mod storage;
 mod symbol;
 mod table;
+mod text_layout;
 #[cfg(feature = "desktop")]
 mod ui;
 mod workbook;

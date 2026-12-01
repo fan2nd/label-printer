@@ -1,6 +1,6 @@
 pub mod db;
 mod discovery;
-mod layout;
+pub(crate) mod layout;
 pub mod manual;
 mod mqtt;
 pub mod panel;
@@ -37,7 +37,11 @@ impl Transport {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area: Option<crate::area::PrintArea>,
     pub job_id: Uuid,
+    #[serde(default, skip_serializing_if = "crate::breaks::Breaks::is_empty")]
+    pub breaks: crate::breaks::Breaks,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<Model>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -72,6 +76,13 @@ pub struct Request {
     pub density: Option<u8>,
     #[serde(default)]
     pub(crate) raster: Option<Vec<u8>>,
+}
+impl Request {
+    pub fn print_area(&self) -> crate::area::PrintArea {
+        self.area
+            .or_else(|| self.template.as_ref().map(|t| t.area))
+            .unwrap_or_default()
+    }
 }
 pub fn media_list() -> Result<Vec<Media>> {
     Ok(crate::core::builtin_media()
@@ -345,6 +356,81 @@ fn preview(c: &rusqlite::Connection, r: &Request) -> Result<(Media, Model, Vec<l
     }
     Ok((stock, model, pages))
 }
+/// Commit the exact pages accepted in the review pane. The PNG shown in review has
+/// reading orientation; history stores the paper-coordinate view of those same bits.
+fn freeze_review(
+    c: &mut rusqlite::Connection,
+    request: &Request,
+    media: &Media,
+    model: Model,
+    pages: &[layout::Page],
+    resume: bool,
+) -> Result<()> {
+    let mut request = request.clone();
+    request.model = Some(model);
+    request.media = Some(media.id);
+    db::validate_request(&request)?;
+    let total = pages
+        .len()
+        .checked_mul(request.copies)
+        .filter(|n| *n > 0)
+        .ok_or("没有可提交的预览页")?;
+    let head = model.head_dots().ok_or("无法确定打印头宽度")?;
+    let snapshots = pages
+        .iter()
+        .map(|page| crate::raster::preview_png(&page.pixels, media, head))
+        .collect::<Result<Vec<_>>>()?;
+    let json = serde_json::to_string(&request).map_err(err)?;
+    let id = request.job_id.to_string();
+    let tx = c
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(err)?;
+    if resume {
+        let state:Option<(String,String,usize,bool)>=tx.query_row(
+            "select phase,source,done,exists(select 1 from attempts where job=?1) from jobs where id=?1",
+            [&id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+        ).optional().map_err(err)?;
+        let Some((phase, source, done, attempted)) = state else {
+            return Err("任务不存在".into());
+        };
+        if phase != "held" {
+            return Err("任务状态已更新，请重新查看".into());
+        }
+        if !db::can_relayout(&source, done, attempted) {
+            return Err("请从任务详情按原稿继续。".into());
+        }
+        tx.execute(
+            "update jobs set request=?2 where id=?1",
+            rusqlite::params![id, json],
+        )
+        .map_err(err)?;
+    } else {
+        let existing: Option<String> = tx
+            .query_row("select original from jobs where id=?", [&id], |r| r.get(0))
+            .optional()
+            .map_err(err)?;
+        if let Some(old) = existing {
+            return if old == json {
+                Ok(())
+            } else {
+                Err("任务 UUID 已用于其他内容。".into())
+            };
+        }
+        db::insert_request(&tx, &request, "桌面", &json)?;
+    }
+    tx.execute("delete from pages where job=?", [&id])
+        .map_err(err)?;
+    for (index, (page, png)) in pages.iter().zip(snapshots).enumerate() {
+        tx.execute(
+            "insert into pages(job,n,pixels,level,preview) values(?,?,?,?,?)",
+            rusqlite::params![id, index, page.pixels, page.level, png],
+        )
+        .map_err(err)?;
+    }
+    tx.execute("update jobs set phase='ready', machine=null, planned_media=?2,planned_material=?3,total=?4,reason='' where id=?1",rusqlite::params![id,media.id.to_string(),request.material,total]).map_err(err)?;
+    tx.commit().map_err(err)
+}
+
 pub struct Client {
     pub transport: Option<Transport>,
     pub id: String,
@@ -365,6 +451,7 @@ impl Client {
             ));
         }
         let r = Request {
+            area: None,
             model: None,
             port: None,
             transport: self.transport,
@@ -381,6 +468,7 @@ impl Client {
             image: None,
             copies: 1,
             allow_split: false,
+            breaks: Default::default(),
             density: Some(level),
             raster: Some(pixels.to_vec()),
         };
@@ -400,5 +488,77 @@ impl Client {
             }
             tokio::time::sleep(std::time::Duration::from_millis(160)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    #[test]
+    fn recovery_keeps_printed_pages_and_manual_batch_artwork() {
+        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        db::init(&c).unwrap();
+        let stock = Media::for_model(Model::P2);
+        for (source, done) in [("桌面", 1), ("手动打印", 0)] {
+            let mut r: Request = serde_json::from_value(serde_json::json!({
+                "job_id": Uuid::new_v4(), "media": stock.id, "model": "P2",
+                "density": 5, "title": "ORIGINAL", "copies": 2,
+            }))
+            .unwrap();
+            let id = r.job_id.to_string();
+            let original = layout::prepare(&r, &stock, Model::P2, "").unwrap();
+            freeze_review(&mut c, &r, &stock, Model::P2, &original, false).unwrap();
+            c.execute(
+                "update jobs set phase='held',source=?2,done=?3 where id=?1",
+                rusqlite::params![id, source, done],
+            )
+            .unwrap();
+            r.title = "NEW layout".into();
+            let revised = layout::prepare(&r, &stock, Model::P2, "").unwrap();
+            assert_ne!(revised[0].pixels, original[0].pixels);
+            assert!(freeze_review(&mut c, &r, &stock, Model::P2, &revised, true).is_err());
+            db::resume(&mut c, &id, "retry").unwrap();
+            let (phase,progress,total,bits,level,request):(String,usize,usize,Vec<u8>,u8,String) = c.query_row(
+                "select phase,done,total,pixels,level,request from jobs join pages on job=id where id=?",
+                [&id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))
+            ).unwrap();
+            assert_eq!((phase.as_str(), progress, total), ("ready", done, 2));
+            assert_eq!((bits, level), (original[0].pixels.clone(), 5));
+            assert_eq!(
+                serde_json::from_str::<Request>(&request).unwrap().title,
+                "ORIGINAL"
+            );
+        }
+    }
+
+    #[test]
+    fn accepting_a_preview_preserves_its_page_and_does_not_enqueue_it_twice() {
+        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        db::init(&c).unwrap();
+        let stock = Media::for_model(Model::P2);
+        let mut request:Request=serde_json::from_value(serde_json::json!({
+            "job_id":Uuid::new_v4(),"media":stock.id,"model":"P2","density":5,"title":"Hello", "copies":2
+        })).unwrap();
+        let pages = layout::prepare(&request, &stock, Model::P2, "").unwrap();
+        freeze_review(&mut c, &request, &stock, Model::P2, &pages, false).unwrap();
+        freeze_review(&mut c, &request, &stock, Model::P2, &pages, false).unwrap();
+        let (bits, level, phase, total): (Vec<u8>, u8, String, usize) = c
+            .query_row(
+                "select pixels,level,phase,total from pages join jobs on jobs.id=pages.job",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (bits, level, phase.as_str(), total),
+            (pages[0].pixels.clone(), 5, "ready", 2)
+        );
+        request.title = "Different".into();
+        assert!(freeze_review(&mut c, &request, &stock, Model::P2, &pages, false).is_err());
+        let n: usize = c
+            .query_row("select count(*) from pages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
     }
 }

@@ -70,7 +70,11 @@ pub fn init(c: &Connection) -> Result<()> {
 pub fn submit(c: &mut Connection, r: &Request) -> Result<String> {
     submit_from(c, r, "CLI")
 }
-pub fn submit_from(c: &mut Connection, r: &Request, source: &str) -> Result<String> {
+pub(super) fn validate_request(r: &Request) -> Result<()> {
+    r.print_area().validate()?;
+    for (value, points) in &r.breaks {
+        crate::breaks::validate(value, points)?;
+    }
     if r.device.is_none()
         && r.model.is_none()
         && (r.media.is_none() || r.material.trim().is_empty())
@@ -83,6 +87,11 @@ pub fn submit_from(c: &mut Connection, r: &Request, source: &str) -> Result<Stri
     if r.density.is_some_and(|n| !(1..=15).contains(&n)) || r.copies == 0 {
         return Err("请检查份数和打印浓度。".into());
     }
+    Ok(())
+}
+
+pub fn submit_from(c: &mut Connection, r: &Request, source: &str) -> Result<String> {
+    validate_request(r)?;
     let value = serde_json::to_string(r).map_err(err)?;
     let tx = c
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -129,6 +138,52 @@ pub struct Machine {
     pub ble: bool,
     pub ambiguous: bool,
 }
+impl Machine {
+    pub fn matches_stock(&self, request: &Request) -> bool {
+        request
+            .media
+            .is_none_or(|id| self.media.as_deref() == Some(&id.to_string()))
+            && (request.material.is_empty() || self.material == request.material)
+            && (self.media.is_some() || request.raster.is_some())
+    }
+}
+
+pub fn online_targets<'a>(
+    c: &Connection,
+    machines: &'a [Machine],
+    request: &Request,
+    bound: Option<&str>,
+) -> Result<Vec<&'a Machine>> {
+    let mut targets = Vec::new();
+    for m in machines.iter().filter(|m| {
+        m.online
+            && !m.ambiguous
+            && bound.is_none_or(|id| id == m.id)
+            && request.model.is_none_or(|model| model == m.model)
+            && request.device.is_none_or(|id| id.to_string() == m.id)
+            && match request.transport {
+                Some(Transport::Usb) => m.usb,
+                Some(Transport::Ble) => m.ble,
+                None => true,
+            }
+    }) {
+        if let Some(port) = &request.port {
+            let online = c
+                .query_row(
+                    "select exists(select 1 from endpoints where machine=? and key=? and online)",
+                    params![m.id, format!("serial:{port}")],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(err)?;
+            if !online {
+                continue;
+            }
+        }
+        targets.push(m);
+    }
+    Ok(targets)
+}
+
 pub fn machines(c: &Connection) -> Result<Vec<Machine>> {
     let mut s=c.prepare("select m.id,model,alias,media,material,max(e.online),max(e.online*e.usb),
     exists(select 1 from endpoints a join endpoints b on a.usb<>b.usb join machines mb on mb.id=b.machine where a.machine=m.id and mb.model=m.model and mb.id<>m.id and a.online and b.online and not exists(select 1 from separate where separate.a=min(m.id,mb.id) and separate.b=max(m.id,mb.id)) and (a.identity is null or b.identity is null or a.identity=b.identity)) ,max(e.online*(1-e.usb)) from machines m join endpoints e on e.machine=m.id group by m.id order by alias,m.id").map_err(err)?;
@@ -276,6 +331,17 @@ pub struct Job {
     pub request: Request,
     pub machine: Option<String>,
 }
+impl Job {
+    /// A manual batch stores each record as pixels. Its title cannot reconstruct it.
+    pub fn may_relayout(&self) -> bool {
+        can_relayout(&self.source, self.done, !self.attempts.is_empty())
+    }
+}
+
+pub(super) fn can_relayout(source: &str, done: usize, attempted: bool) -> bool {
+    done == 0 && !attempted && source != "手动打印"
+}
+
 pub fn jobs(c: &Connection) -> Result<Vec<Job>> {
     list_jobs(c, false)
 }
@@ -313,15 +379,15 @@ pub fn resume_page(
     let tx = c
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(err)?;
-    let (phase, raw): (String, String) = tx
-        .query_row("select phase,request from jobs where id=?", [id], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+    let (phase, raw, done, machine): (String, String, usize, Option<String>) = tx
+        .query_row(
+            "select phase,request,done,machine from jobs where id=?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
         .map_err(err)?;
     if let Some(expected) = expected_page {
-        let page: usize = tx
-            .query_row("select done+1 from jobs where id=?", [id], |r| r.get(0))
-            .map_err(err)?;
+        let page = done + 1;
         if page != expected {
             return Err("当前张已改变，请刷新。".into());
         }
@@ -331,21 +397,57 @@ pub fn resume_page(
         tx.execute("update jobs set done=done+?1,phase=case when done+?1=total then 'finished' else 'ready' end,reason='' where id=?2",params![usize::from(action=="printed"),id]).map_err(err)?;
     } else if phase == "held" {
         let mut r: Request = serde_json::from_str(&raw).map_err(err)?;
-        if action == "split" {
-            r.allow_split = true
-        } else if let Some(v) = action.strip_prefix("density=") {
-            r.density = Some(
-                v.parse::<u8>()
-                    .ok()
-                    .filter(|x| (1..=15).contains(x))
-                    .ok_or("浓度应为1～15")?,
+        let frozen = tx
+            .query_row(
+                "select exists(select 1 from pages where job=?)",
+                [id],
+                |r| r.get::<_, bool>(0),
             )
+            .map_err(err)?;
+        if let Some(value) = action.strip_prefix("device=") {
+            let selected = Uuid::parse_str(value).map_err(|_| "设备 UUID 无效")?;
+            let machines = machines(&tx)?;
+            if !online_targets(&tx, &machines, &r, machine.as_deref())?
+                .into_iter()
+                .any(|m| m.id == selected.to_string() && m.matches_stock(&r))
+            {
+                return Err("设备或装纸已变化，请重新选择".into());
+            }
+            r.device = Some(selected);
+        } else if action == "split" {
+            r.allow_split = true;
+        } else if let Some(v) = action.strip_prefix("density=") {
+            let level = v
+                .parse::<u8>()
+                .ok()
+                .filter(|x| (1..=15).contains(x))
+                .ok_or("浓度应为1～15")?;
+            if frozen {
+                let started = done > 0
+                    || tx
+                        .query_row(
+                            "select exists(select 1 from attempts where job=?)",
+                            [id],
+                            |r| r.get::<_, bool>(0),
+                        )
+                        .map_err(err)?;
+                if started {
+                    return Err("已有发送记录，请用 retry 按原浓度继续。".into());
+                }
+                tx.execute("update pages set level=? where job=?", params![level, id])
+                    .map_err(err)?;
+            }
+            r.density = Some(level);
         } else if action != "retry" {
             return Err("恢复操作无效".into());
         }
         tx.execute(
-            "update jobs set request=?,phase='queued',reason='' where id=?",
-            params![serde_json::to_string(&r).map_err(err)?, id],
+            "update jobs set request=?,phase=?,reason='' where id=?",
+            params![
+                serde_json::to_string(&r).map_err(err)?,
+                if frozen { "ready" } else { "queued" },
+                id
+            ],
         )
         .map_err(err)?;
     } else {

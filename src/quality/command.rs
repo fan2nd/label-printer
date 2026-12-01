@@ -72,9 +72,9 @@ impl QualityArgs {
                 }
             }
             Action::Recommend { profile, content } => {
-                let (svg, m) = content.render(Model::P2)?;
+                let (svg, m, area) = content.render(Model::P2)?;
                 let p = get(profile)?;
-                let d = recommend(&p, &m, &Model::P2.rasterize(&svg, &m)?, &svg)?;
+                let d = recommend(&p, &m, &Model::P2.rasterize_in_area(&svg, &m, area)?, &svg)?;
                 println!("推荐浓度 {d}");
             }
             Action::List => {

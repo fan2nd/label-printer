@@ -123,8 +123,7 @@ pub fn Center(
     let mut go_b = go;
     let mut go_c = go;
     if let Some(r) = edit_job() {
-        let id = r.job_id.to_string();
-        return rsx! {Review{initial:r,editable:true,on_close:move |_|edit_job.set(None),on_apply:move |r|match apply(&id,&r){Ok(())=>edit_job.set(None),Err(e)=>notice.set((e,true))}}};
+        return rsx! {Review{resume:true,initial:r,editable:true,on_close:move |_|edit_job.set(None),on_apply:move |result|match result{Ok(())=>edit_job.set(None),Err(e)=>notice.set((e,true))}}};
     }
     rsx! {section{class:"fleet",
         header{h2{"打印中心"}button{onclick:move |_|open.set(false),"返回编辑器"}}
@@ -199,7 +198,7 @@ pub fn Center(
                 if n>0{div{class:"actions",button{disabled:index()==0,onclick:move |_|index.set(index()-1),"上一张"}span{"{index()+1} / {n}"}button{disabled:index()+1>=n,onclick:move |_|index.set(index()+1),"下一张"}}}
                 if j.phase=="uncertain" && current==j.done{div{class:"actions",button{onclick:move |_|next("printed"),"第 {j.done+1} 张已出，继续"}button{onclick:move |_|retry("reprint"),"补打第 {j.done+1} 张后继续"}}}
                 if j.phase=="held"{
-                    button{onclick:move |_|{let mut r=j.request.clone();if r.device.is_none(){r.device=j.machine.as_deref().and_then(|id|id.parse().ok())}edit_job.set(Some(r))},"修改本次内容与排版"}
+                    HeldActions{key:"{j.id}",job:j.clone(),machines:list.clone(),on_edit:move|r|edit_job.set(Some(r)),on_result:move|r|diagnose(r)}
 
                 }
             }}
@@ -208,30 +207,82 @@ pub fn Center(
         if !selected().is_empty(){button{onclick:move |_|{selected.set(String::new());index.set(0)},"返回列表"}}
     }}
 }
-fn apply(id: &str, r: &Request) -> Result<()> {
-    let c = db::open()?;
-    let n = c
-        .execute(
-            "update jobs set request=?,phase='queued',reason='' where id=? and phase='held'",
-            params![serde_json::to_string(r).map_err(err)?, id],
-        )
-        .map_err(err)?;
-    if n == 0 {
-        return Err("任务状态已更新".into());
+#[component]
+fn HeldActions(
+    job: Job,
+    machines: Vec<Machine>,
+    on_edit: EventHandler<Request>,
+    on_result: EventHandler<Result<()>>,
+) -> Element {
+    let mut selected = use_signal(String::new);
+    let mut request = job.request.clone();
+    if request.device.is_none() {
+        request.device = job.machine.as_ref().and_then(|id| id.parse().ok());
     }
-    Ok(())
+    let choices = if request.device.is_none() && request.model.is_some() {
+        match db::open().and_then(|c| db::online_targets(&c, &machines, &request, None)) {
+            Ok(targets) => targets
+                .into_iter()
+                .filter(|m| m.matches_stock(&request))
+                .collect::<Vec<_>>(),
+            Err(e) => return rsx! {span{role:"status","{e}"}},
+        }
+    } else {
+        Vec::new()
+    };
+    let selected_id = selected();
+    let choose_device = choices.len() > 1 || !selected_id.is_empty();
+    let picked = choices.iter().find(|m| m.id == selected_id);
+    if let Some(m) = picked {
+        request.device = m.id.parse().ok();
+    }
+    let disabled = choose_device && picked.is_none();
+    let action = picked.map_or_else(|| "retry".to_owned(), |m| format!("device={}", m.id));
+    let label = if job.total > 0 {
+        "按原稿继续"
+    } else {
+        "重新排队"
+    };
+    let id = job.id.clone();
+    rsx! {
+        if choose_device {
+            label{"打印设备" select{value:"{selected}",onchange:move|e|selected.set(e.value()),
+                option{value:"","请选择设备"}
+                for m in choices { option{value:"{m.id}","{m.alias} · {m.id.chars().take(8).collect::<String>()}"} }
+            }}
+        }
+        div{class:"actions",
+            button{disabled,onclick:move |_|on_result.call(db::open().and_then(|mut c|db::resume_page(&mut c,&id,&action,Some(job.done+1)))), "{label}"}
+            if job.may_relayout() {
+                button{disabled,onclick:move |_|on_edit.call(request.clone()),"修改本次内容与排版"}
+            }
+        }
+    }
 }
 
+fn field_breaks_mut<'a>(r: &'a mut Request, key: &str) -> &'a mut crate::breaks::Breaks {
+    if let Some(f) = r
+        .template
+        .as_mut()
+        .and_then(|t| t.elements.iter_mut().find(|f| f.id.to_string() == key))
+    {
+        &mut f.breaks
+    } else {
+        &mut r.breaks
+    }
+}
 #[component]
 pub fn Review(
     initial: Request,
     on_close: EventHandler<()>,
-    on_apply: EventHandler<Request>,
+    on_apply: EventHandler<Result<()>>,
+    #[props(default)] resume: bool,
     editable: bool,
 ) -> Element {
     let mut draft = use_signal(|| initial.clone());
     let mut page = use_signal(|| 0usize);
     let mut details = use_signal(|| false);
+    let mut editing = use_signal(|| None::<(String, String, Option<Vec<usize>>)>);
     let mut field = use_signal(String::new);
     let plan = use_memo(move || db::open().and_then(|c| preview(&c, &draft())));
     let r = draft();
@@ -242,23 +293,94 @@ pub fn Review(
         r.fields.get(&key).cloned().unwrap_or_default()
     };
     let result = plan.read();
+    let area_media = result
+        .as_ref()
+        .ok()
+        .map(|(m, model, _)| (m.clone(), *model))
+        .or_else(|| {
+            r.template
+                .as_ref()
+                .map(|t| t.media.clone())
+                .or_else(|| {
+                    media_list()
+                        .ok()?
+                        .into_iter()
+                        .find(|m| Some(m.id) == r.media)
+                })
+                .and_then(|m| {
+                    r.model
+                        .or_else(|| {
+                            crate::core::builtin_media()
+                                .iter()
+                                .find(|(_, s, _)| s.id == m.id)
+                                .map(|v| v.0)
+                        })
+                        .map(|model| (m, model))
+                })
+        });
+    let mut begin = move |key: String, value: String| {
+        if editing
+            .peek()
+            .as_ref()
+            .is_some_and(|(k, v, _)| k == &key && v == &value)
+        {
+            return;
+        }
+        let previous = field_breaks_mut(&mut draft(), &key).get(&value).cloned();
+        editing.set(Some((key, value, previous)));
+    };
     rsx! {section{class:"fleet",
         header{h2{"自动排版预览"}button{onclick:move |_|on_close.call(()),"返回"}}
-        if let Ok((m,model,_))=&*result{span{"{m.width_mm} × {m.length_mm} mm · 出纸 {crate::stock::feed_arrow(model.reading_turns(m.canvas_size()))}"}}
+        if let Some((m,model))=area_media {div{class:"actions",
+            span{"{m.width_mm} × {m.length_mm} mm · 出纸 {crate::stock::feed_arrow(model.reading_turns(m.canvas_size()))}"}
+            crate::ui::layout_controls::AreaPicker{media:m,model,area:r.area.or_else(||r.template.as_ref().map(|t|t.area)).unwrap_or_default(),on_change:move|a|{draft.write().area=Some(a);page.set(0);}}
+        }}
         if editable{
             label{"修改本次内容" select{value:"{key}",onchange:move|e|field.set(e.value()),option{value:"","标题"}for name in r.fields.keys(){option{value:"{name}","{name}"}}}}
-            input{"aria-label":"字段内容",value:"{value}",oninput:move|e|{if key.is_empty(){draft.write().title=e.value()}else{draft.write().fields.insert(key.clone(),e.value());}page.set(0)}}
+            input{"aria-label":"字段内容",value:"{value}",oninput:move|e|{let k=field();if k.is_empty(){draft.write().title=e.value()}else{draft.write().fields.insert(k,e.value());}page.set(0)}}
         }
         div{class:"actions",label{"链路" select{value:r.transport.map(Transport::label).unwrap_or("auto"),onchange:move|e|draft.write().transport=match e.value().as_str(){"USB"=>Some(Transport::Usb),"BLE"=>Some(Transport::Ble),_=>None},option{value:"auto","自动（优先 USB）"}option{value:"USB","USB"}option{value:"BLE","BLE"}}}label{"允许拆张" input{type:"checkbox",checked:r.allow_split,onchange:move|e|{draft.write().allow_split=e.checked();page.set(0)}}}
             label{"浓度" select{value:r.density.unwrap_or(0).to_string(),onchange:move|e|draft.write().density=e.value().parse::<u8>().ok().filter(|v|*v>0),option{value:"0","随设备"}for n in 1..=15{option{value:"{n}","{n}"}}}}}
+        if let Some((key,value,previous))=editing(){
+            {let summary=result.as_ref().ok().and_then(|(_,_,pages)|pages.get(page()).and_then(|p|p.parts.iter().find(|part|part.key==key && part.value==value))).map(|p|format!("{} 行 · {} 点",p.lines.len(),p.font_size)).unwrap_or_default();
+            let current=crate::breaks::allowed(field_breaks_mut(&mut draft(),&key),&value);
+            let key2=key.clone();let value2=value.clone();
+            rsx!{crate::ui::layout_controls::BreakEditor{key:"{key}:{value}",value:value.clone(),current,summary,
+                on_change:move|v|{field_breaks_mut(&mut draft.write(),&key2).insert(value2.clone(),v);},
+                on_cancel:move |_|{let mut req=draft.write();let b=field_breaks_mut(&mut req,&key);if let Some(v)=&previous{b.insert(value.clone(),v.clone());}else{b.remove(&value);}editing.set(None);},on_done:move |_|editing.set(None)}}
+            }
+        }
         match &*result{
-            Ok((_,_,pages))=>{let n=pages.len();let i=page().min(n-1);let p=&pages[i];
-            rsx!{img{class:"fleet-preview",src:"{p.preview}",alt:"当前物理页打印点阵"}
+            Ok((media,model,pages))=>{let n=pages.len();let i=page().min(n-1);let p=&pages[i];
+            let (w,h)=media.canvas_size();let (vw,vh)=if model.reading_turns((w,h))%2==1{(h,w)}else{(w,h)};
+            rsx!{svg{class:"fleet-preview",view_box:"0 0 {vw} {vh}",role:"group","aria-label":"当前物理页打印点阵",
+                image{href:"{p.preview}",width:"{vw}",height:"{vh}"}
+                if let Ok(rect)=r.print_area().reading_rect(media,*model){
+                    rect{class:"area-outline",x:"{rect.x}",y:"{rect.y}",width:"{rect.w}",height:"{rect.h}"}}
+                for part in &p.parts {for &[x,y,w,h] in &part.rects{
+                    {let key=part.key.clone();let text=part.value.clone();
+                     rsx!{rect{class:"break-hit",x:"{x}",y:"{y}",width:"{w}",height:"{h}",role:"button",tabindex:"0","aria-label":"编辑 {text} 的断点",
+                         onclick:{let key=key.clone();let text=text.clone();move |_|begin(key.clone(),text.clone())},
+                         onkeydown:move |e|if e.key()==Key::Enter || e.key()==Key::Character(" ".into()){begin(key.clone(),text.clone())}
+                     }}}
+                }
+                if editing().as_ref().is_some_and(|(k,v,_)|*k==part.key && *v==part.value){
+                    {let key=part.key.clone();let value=part.value.clone();let points=crate::breaks::allowed(field_breaks_mut(&mut draft(),&key),&value);
+                     let font=r.template.as_ref().and_then(|t|t.elements.iter().find(|f|f.id.to_string()==key)).and_then(|f|f.font_family.clone());
+                     let rects=part.rects.iter().map(|r|r.map(i64::from)).collect();
+                     rsx!{crate::ui::layout_controls::DotGaps{value:value.clone(),lines:part.lines.clone(),rects,rotation:part.rotation,size:part.font_size,font,points:points.clone(),
+                         on_toggle:move|i|{field_breaks_mut(&mut draft.write(),&key).insert(value.clone(),crate::ui::layout_controls::toggle_point(points.clone(),i));}
+                     }}}
+                }
+                }
+            }
                 div{class:"actions",button{disabled:i==0,onclick:move |_|page.set(i-1),"上一张"}span{"{i+1} / {n}"}button{disabled:i+1>=n,onclick:move |_|page.set(i+1),"下一张"}button{onclick:move |_|details.toggle(),"字号与换行"}}
                 if details(){select{"aria-label":"各行实际字号",for line in p.changes.split("　"){option{"{line}"}}}}
-                footer{button{class:"primary",disabled:r.device.is_none()&&r.material.trim().is_empty(),onclick:move |_|on_apply.call(draft()),"按预览打印 · {n*r.copies} 张"}}
+                footer{button{class:"primary",onclick:move |_|{let result=match &*plan.read(){Ok((media,model,pages))=>db::open().and_then(|mut c|freeze_review(&mut c,&draft(),media,*model,pages,resume)),Err(e)=>Err(e.clone())};on_apply.call(result)},"按预览打印 · {n*r.copies} 张"}}
             }},
-            Err(e)=>rsx!{p{role:"status","{e}"}}
+            Err(e)=>rsx!{p{role:"status","{e}"}if editing().is_none() && !value.trim().is_empty() && (key.is_empty() || crate::text_layout::is_part_key(&key)){
+                button{onclick:move |_|begin(key.clone(),value.clone()),"调整断点"}
+            } }
         }
     }}
 }

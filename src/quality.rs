@@ -247,6 +247,47 @@ fn sample_load(p: &Profile) -> Result<InkLoad, String> {
     LAST.with_borrow_mut(|last| *last = Some((p.media.clone(), p.font.clone(), envelope.clone())));
     Ok(envelope)
 }
+/// Intersect this individual symbol's ink with the actual, masked P2 head rows.
+/// A neighboring element can otherwise turn whitespace inside these bounds black.
+fn visible_ink(
+    region: &crate::core::QualityRegion<'_>,
+    page: &[u8],
+    across: usize,
+) -> Result<bool, String> {
+    let [x, y, w, h] = region.rect;
+    let (left, top) = (x.max(0), y.max(0));
+    let right = x.saturating_add(w).min(page.len() as i64 / 48);
+    let bottom = y.saturating_add(h).min(across as i64);
+    if left >= right || top >= bottom {
+        return Ok(false);
+    }
+    let width = right - left;
+    let height = bottom - top;
+    let printed = |px: i64, py: i64| {
+        let dot = (384 - across) / 2 + across - 1 - py as usize;
+        page[px as usize * 48 + dot / 8] & (0x80 >> (dot % 8)) != 0
+    };
+    if !(top..bottom).any(|py| (left..right).any(|px| printed(px, py))) {
+        return Ok(false);
+    }
+    let Some(art) = region.artwork else {
+        return Ok(true);
+    };
+    let turn = match region.turn {
+        90 => format!("translate({w} 0) rotate(90)"),
+        180 => format!("translate({w} {h}) rotate(180)"),
+        270 => format!("translate(0 {h}) rotate(270)"),
+        _ => String::new(),
+    };
+    let dx = x - left;
+    let dy = y - top;
+    let window=format!("<svg xmlns='http://www.w3.org/2000/svg' width='{width}' height='{height}'><g transform='translate({dx} {dy}) {turn}'>{art}</g></svg>");
+    let ink = crate::raster::ink_mask(&window)?;
+    Ok(ink
+        .into_iter()
+        .enumerate()
+        .any(|(i, black)| black && printed(left + i as i64 % width, top + i as i64 / width)))
+}
 pub fn recommend(profile: &Profile, media: &Media, page: &[u8], svg: &str) -> Result<u8, String> {
     if profile.media != *media {
         return Err("此纸张规格缺少校准。".into());
@@ -288,16 +329,10 @@ pub fn recommend(profile: &Profile, media: &Media, page: &[u8], svg: &str) -> Re
         }
     }
     // Ink bounds come from the resolved, rotated artwork of this record.
-    for (key, x, y, w, h, font) in crate::core::quality_regions(svg) {
-        let visible = (x.max(0)..(x + w).min(page.len() as i64 / 48)).any(|feed| {
-            (y.max(0)..(y + h).min(across as i64)).any(|a| {
-                let dot = (384 - across) / 2 + across - 1 - a as usize;
-                page[feed as usize * 48 + dot / 8] & (0x80 >> (dot % 8)) != 0
-            })
-        });
-        if visible {
-            if key == "text" {
-                let (size, family) = font.split_once(':').unwrap_or(("0", ""));
+    for region in crate::core::quality_regions(svg) {
+        if visible_ink(&region, page, across)? {
+            if region.key == "text" {
+                let (size, family) = region.font.split_once(':').unwrap_or(("0", ""));
                 if family != profile.font && !(family.is_empty() && profile.font == "sans-serif") {
                     return Err("当前字体缺少校准，请手选浓度。".into());
                 }
@@ -306,9 +341,9 @@ pub fn recommend(profile: &Profile, media: &Media, page: &[u8], svg: &str) -> Re
                     return Err("文字小于已测字号，请手选浓度。".into());
                 }
                 needs.insert(if size < 18 { 5 } else { 7 });
-            } else if key == "qr" {
+            } else if region.key == "qr" {
                 needs.insert(9);
-            } else if key == "barcode" {
+            } else if region.key == "barcode" {
                 needs.insert(10);
             }
         }
@@ -386,6 +421,142 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn clipped_code_does_not_select_density_for_the_remaining_solid_bar() {
+        let mut p = fixture();
+        for level in LEVELS {
+            p.mark(level, "6mm", "合格").unwrap();
+            p.mark(
+                level,
+                "qr",
+                if level == 1 {
+                    "无法识读"
+                } else {
+                    "读值正确"
+                },
+            )
+            .unwrap();
+        }
+        // Left bar in head dots 64..88, a second block in the QR region at dots 160..184.
+        let mut pixels = vec![0; 240 * 48];
+        for row in pixels.chunks_exact_mut(48).take(48) {
+            row[8..11].fill(255);
+            row[20..23].fill(255);
+        }
+        let svg = "<svg><g data-quality='qr' data-region='0 100 48 100'/></svg>";
+        assert_eq!(recommend(&p, &p.media, &pixels, svg), Ok(5));
+        "left=10"
+            .parse::<crate::area::PrintArea>()
+            .unwrap()
+            .mask(&mut pixels, &p.media, crate::stock::Model::P2)
+            .unwrap();
+        assert_eq!(recommend(&p, &p.media, &pixels, svg), Ok(1));
+    }
+
+    // P2 reading axes are rotated clockwise relative to the paper coordinates.
+    fn p2_window(media: &Media, [x, y, w, h]: [i64; 4]) -> crate::area::PrintArea {
+        let mm = |n: i64| n as f64 * 25.4 / f64::from(media.dpi);
+        crate::area::PrintArea::Rect {
+            x_mm: mm(i64::from(media.canvas_size().1) - y - h),
+            y_mm: mm(x),
+            width_mm: mm(h),
+            height_mm: mm(w),
+        }
+    }
+
+    #[test]
+    fn rotated_auto_sized_lines_use_only_the_visible_actual_font_sizes() {
+        use crate::{
+            core::{quality_regions, render_svg, Row, Template},
+            stock::Model,
+        };
+        let mut profile = fixture();
+        profile.font = crate::raster::LABEL_FONT.into();
+        for level in LEVELS {
+            for (i, key) in ITEMS.iter().enumerate() {
+                profile
+                    .mark(
+                        level,
+                        key,
+                        if *key == "small" && level == 1 {
+                            "糊字"
+                        } else {
+                            choices(i)[0]
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+        let mut t = Template::example();
+        t.media = profile.media.clone();
+        t.elements.truncate(1);
+        let f = &mut t.elements[0];
+        (f.x, f.y, f.w, f.h) = (30, 40, 100, 76);
+        f.font_size = Some(30);
+        f.text = "{型号}".into();
+        f.detail_fields = vec!["品牌".into()];
+        for turn in [0, 90, 180, 270] {
+            t.elements[0].rotation = turn;
+            for brand in ["TI", "LONG BRAND ELECTRONICS"] {
+                let row = Row::from([("品牌".into(), brand.into()), ("型号".into(), "A1".into())]);
+                let svg = render_svg(&t, &row, "1").unwrap();
+                let regions = quality_regions(&svg);
+                assert_eq!(regions.len(), 2);
+                let bytes = Model::P2.rasterize(&svg, &t.media).unwrap();
+                let result = recommend(&profile, &t.media, &bytes, &svg);
+                if brand == "TI" {
+                    assert_eq!(result, Ok(5), "turn {turn}");
+                } else {
+                    assert!(
+                        result.unwrap_err().contains("文字小于已测字号"),
+                        "turn {turn}"
+                    );
+                }
+                // The remaining title is independently large and has a passing D1 score.
+                let window = p2_window(&t.media, regions[1].rect);
+                let cropped = Model::P2.rasterize_in_area(&svg, &t.media, window).unwrap();
+                assert_eq!(
+                    recommend(&profile, &t.media, &cropped, &svg),
+                    Ok(1),
+                    "turn {turn}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn another_elements_dot_in_a_cropped_text_gap_does_not_count_as_visible_type() {
+        use crate::{
+            core::{editor_art, render_svg, Kind, Row, Template},
+            stock::Model,
+        };
+        let mut profile = fixture();
+        profile.font = crate::raster::LABEL_FONT.into();
+        for level in LEVELS {
+            profile.mark(level, "1mm", "合格").unwrap();
+        }
+        let mut t = Template::example();
+        t.media = profile.media.clone();
+        t.elements.truncate(1);
+        let f = &mut t.elements[0];
+        (f.x, f.y) = (20, 50);
+        f.text = "I          I".into();
+        f.font_size = Some(10);
+        let row = Row::new();
+        let (b, _) = editor_art(f, &row, "1", 0).unwrap();
+        let mut dot = f.clone();
+        dot.kind = Kind::Rectangle;
+        dot.x += i64::from(b.w / 2);
+        dot.y += 2;
+        (dot.w, dot.h, dot.filled) = (3, 3, true);
+        let window = p2_window(&t.media, [dot.x, dot.y, 3, 3]);
+        t.elements.push(dot);
+        let svg = render_svg(&t, &row, "1").unwrap();
+        let cropped = Model::P2.rasterize_in_area(&svg, &t.media, window).unwrap();
+        assert_eq!(cropped.iter().map(|b| b.count_ones()).sum::<u32>(), 9);
+        assert_eq!(recommend(&profile, &t.media, &cropped, &svg), Ok(1));
+    }
+
     #[test]
     fn mixed_content_requires_common_observed_density() {
         let mut p = fixture();

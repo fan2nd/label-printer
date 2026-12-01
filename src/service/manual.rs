@@ -8,10 +8,12 @@ use uuid::Uuid;
 
 #[derive(Clone, PartialEq)]
 pub struct Draft {
+    pub area: crate::area::PrintArea,
     pub model: Model,
     pub media: Media,
     pub title: String,
     pub records: Vec<String>,
+    pub record_inputs: Vec<(crate::core::Template, crate::core::Row, String)>,
     pub copies: usize,
     pub proof: bool,
     pub turns: u8,
@@ -39,8 +41,20 @@ fn prepare(
     });
     d.records
         .iter()
-        .map(|svg| {
-            let pixels = model.rasterize(svg, &d.media)?;
+        .enumerate()
+        .map(|(i, original_svg)| {
+            let updated;
+            let svg = if let Some((t, row, seq)) =
+                d.record_inputs.get(i).filter(|(t, _, _)| t.area != d.area)
+            {
+                let mut task = t.clone();
+                task.set_print_area(d.area, model)?;
+                updated = crate::core::render_svg(&task, row, seq)?;
+                &updated
+            } else {
+                original_svg
+            };
+            let pixels = model.rasterize_in_area(svg, &d.media, d.area)?;
             let level = if model != Model::P2 {
                 Ok(1)
             } else if density != 0 {
@@ -97,7 +111,7 @@ fn enqueue(
         String::new()
     };
     let id = Uuid::new_v4();
-    let r:Request=serde_json::from_value(serde_json::json!({"job_id":id,"device":id_target,"model":machine.map(|m|m.model).unwrap_or(d.model),"media":stock,"material":material,"title":d.title,"copies":d.copies,"transport":transport})).map_err(err)?;
+    let r:Request=serde_json::from_value(serde_json::json!({"job_id":id,"device":id_target,"model":machine.map(|m|m.model).unwrap_or(d.model),"media":stock,"material":material,"title":d.title,"area":d.area,"copies":d.copies,"transport":transport})).map_err(err)?;
     db::insert_request(
         &tx,
         &r,
@@ -149,7 +163,7 @@ pub fn Confirm(
     on_close: EventHandler<()>,
     on_submit: EventHandler<String>,
 ) -> Element {
-    let d = use_signal(|| draft.clone());
+    let mut d = use_signal(|| draft.clone());
     let mut devices = use_signal(Vec::<Machine>::new);
     let mut selected = use_signal(String::new);
     let mut touched = use_signal(|| false);
@@ -202,7 +216,7 @@ pub fn Confirm(
             }
             let model = snapshot.as_ref().map_or(draft.model, |m| m.model);
             let id = snapshot.map(|m| m.id);
-            let key = id.clone();
+            let key = (id.clone(), draft.area, preference);
             let sheets = tokio::task::spawn_blocking(move || {
                 prepare(&draft, model, id.as_deref(), preference)
             })
@@ -235,8 +249,9 @@ pub fn Confirm(
     let result = read
         .as_ref()
         .and_then(Option::as_ref)
-        .filter(|(id, _)| {
-            id.as_deref() == machine.as_ref().map(|m| m.id.as_str())
+        .filter(|((id, area, _), _)| {
+            *area == d.read().area
+                && id.as_deref() == machine.as_ref().map(|m| m.id.as_str())
                 && (machine.is_some() || list.is_empty())
         })
         .map(|(_, r)| r);
@@ -257,7 +272,10 @@ pub fn Confirm(
     };
     rsx! {
         dialog{class:"dialog native-dialog manual-print","aria-label":"手动打印",onmounted:move|e|{let _=e;let _=document::eval("const d=document.querySelector('.manual-print');d.showModal();");},oncancel:move|_|on_close.call(()),
-            h2{if draft.proof{"试打当前页"}else{"批量打印"}}
+            div{class:"section-row",h2{if draft.proof{"试打当前页"}else{"批量打印"}}
+            crate::ui::layout_controls::AreaPicker{media:stock.clone(),model:machine.as_ref().map(|m|m.model).unwrap_or(draft.model),area:d.read().area,
+                on_change:move|area|{ Arc::make_mut(&mut *d.write()).area=area;levels.write().clear(); }
+            }}
             if list.is_empty(){p{role:"status","等待 {draft.model.name()} · 提交后自动重扫"}}
             else {label{"打印机" select{value:"{selected}",onchange:move|e|{touched.set(true);selected.set(e.value());levels.write().clear();transport.set(None);error.set(String::new());},
                 option{value:"",selected:selected().is_empty(),"选择打印机"}
@@ -270,7 +288,10 @@ pub fn Confirm(
             }
             if machine.is_some() && result.is_none(){p{role:"status","正在生成打印点阵…"}}
             if let Some(sheets)=pages.as_ref(){
-                span{class:"muted","出纸 {arrow}"} svg{class:"manual-proof",view_box:"0 0 {vw} {vh}",role:"img","aria-label":"实际打印点阵", image{href:"{sheets[idx].preview}",width:"{w}",height:"{h}",transform:"{transform}"}}
+                span{class:"muted","出纸 {arrow}"} svg{class:"manual-proof",view_box:"0 0 {vw} {vh}",role:"img","aria-label":"实际打印点阵", image{href:"{sheets[idx].preview}",width:"{w}",height:"{h}",transform:"{transform}"}
+                    if let Ok(rect)=d.read().area.paper_rect(stock,machine.as_ref().map(|m|m.model).unwrap_or(draft.model)){
+                        rect{class:"area-outline",x:"{rect.x}",y:"{rect.y}",width:"{rect.w}",height:"{rect.h}",transform:"{transform}"}}
+                }
                 if !draft.proof{div{class:"actions",button{disabled:idx==0,onclick:move |_|index.set(idx-1),"上一条"}span{"{idx+1}/{n} 条 × {draft.copies} 份"}button{disabled:idx+1>=n,onclick:move |_|index.set(idx+1),"下一条"}}}
                 if let Err(reason)=&sheets[idx].level{label{"本条浓度 · {reason}" select{value:levels.read().get(&idx).copied().unwrap_or(0).to_string(),onchange:move|e|{if let Ok(l @ 1..=15)=e.value().parse::<u8>(){levels.write().insert(idx,l);}else{levels.write().remove(&idx);}},option{value:"0","请选择"}for l in 1..=15{option{value:"{l}","{l}"}}}}}
                 if !ready && n>1{ {let missing=sheets.iter().enumerate().filter(|(i,s)|s.level.is_err()&&!levels.read().contains_key(i)).map(|(i,_)|i).collect::<Vec<_>>();let first=missing[0];rsx!{div{class:"actions",button{onclick:move |_|index.set(first),"{missing.len()} 条待选浓度"}if let Some(level)=levels.read().get(&idx).copied(){button{onclick:move |_|{for &i in &missing{levels.write().insert(i,level);}},"应用到其余待选条目"}}}}} }
@@ -345,6 +366,8 @@ mod tests {
         let mut m = machine(&mut c, "A", &media);
         c.execute("update machines set media=null", []).unwrap();
         let d = Draft {
+            record_inputs: Vec::new(),
+            area: Default::default(),
             model: Model::P0,
             title: "料号".into(),
             media: media.clone(),

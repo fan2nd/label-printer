@@ -127,6 +127,7 @@ fn tile(i: usize, dpi: u32, font: &str, height: usize) -> Result<Tile, String> {
     let margin = if i == 9 { 8 } else { 20 };
     let field = Field {
         detail_fields: Vec::new(),
+        breaks: Default::default(),
         adaptive: false,
         id: Uuid::nil(),
         kind,

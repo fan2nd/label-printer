@@ -30,40 +30,11 @@ where
             .iter()
             .filter(|j| matches!(j.phase.as_str(), "queued" | "ready"))
         {
-            let target = |m: &db::Machine| {
-                j.request.model.is_none_or(|v| v == m.model)
-                    && j.machine.as_ref().is_none_or(|v| v == &m.id)
-                    && j.request.device.is_none_or(|v| v.to_string() == m.id)
-            };
-            let link_ok = |m: &db::Machine| {
-                m.online
-                    && !m.ambiguous
-                    && match j.request.transport {
-                        Some(Transport::Usb) => m.usb,
-                        Some(Transport::Ble) => m.ble,
-                        None => true,
-                    }
-            };
-            let mut online = Vec::new();
-            for m in machines.iter().filter(|m| target(m) && link_ok(m)) {
-                if let Some(port) = &j.request.port {
-                    let has_port=c.query_row("select exists(select 1 from endpoints where machine=? and key=? and online)", params![m.id,format!("serial:{port}")], |r|r.get::<_,bool>(0)).map_err(err)?;
-                    if !has_port {
-                        continue;
-                    }
-                }
-                online.push(m);
-            }
+            let online = db::online_targets(&c, &machines, &j.request, j.machine.as_deref())?;
             let mut candidates = online
                 .iter()
                 .copied()
-                .filter(|m| {
-                    j.request
-                        .media
-                        .is_none_or(|id| Some(id.to_string()) == m.media)
-                        && (j.request.material.is_empty() || m.material == j.request.material)
-                        && (m.media.is_some() || j.request.raster.is_some())
-                })
+                .filter(|m| m.matches_stock(&j.request))
                 .collect::<Vec<_>>();
             if candidates.is_empty() {
                 let mut reasons = Vec::new();
@@ -495,6 +466,70 @@ mod tests {
             }
         });
     }
+    #[test]
+    fn held_review_resumes_its_frozen_page_on_the_selected_printer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue");
+        let open = move || Connection::open(&path).map_err(err);
+        let mut c = open().unwrap();
+        db::init(&c).unwrap();
+        let devices = Devices::default();
+        let stock = Media::for_model(Model::P2);
+        let mut stations = Vec::new();
+        for key in ["ble:a", "ble:b"] {
+            let id = db::register(&mut c, key, false, Model::P2, key, Some(key)).unwrap();
+            set_stock(&c, &id, stock.id, "白").unwrap();
+            let sink = Arc::new(Mutex::new(Vec::new()));
+            devices.lock().unwrap().insert(
+                key.into(),
+                Arc::new(tokio::sync::Mutex::new(Device::Recorder(sink.clone()))),
+            );
+            stations.push((id, sink));
+        }
+        let r:Request=serde_json::from_value(serde_json::json!({
+            "job_id":Uuid::new_v4(),"model":"P2","media":stock.id,"material":"白","title":"REVIEWED","density":5
+        })).unwrap();
+        let id = r.job_id.to_string();
+        let mut pages = layout::prepare(&r, &stock, Model::P2, "").unwrap();
+        // A per-page choice differs from the request-level value used by a fresh layout.
+        pages[0].level = 7;
+        freeze_review(&mut c, &r, &stock, Model::P2, &pages, false).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&rt, async {
+            let worker = tokio::task::spawn_local(run(devices, open, discovery::Scans::default()));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while db::jobs(&c).unwrap()[0].phase != "held" {
+                    assert!(!worker.is_finished());
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let selected = &stations[1].0;
+                let bind = format!("device={selected}");
+                set_stock(&c, selected, stock.id, "银").unwrap();
+                assert!(db::resume(&mut c, &id, &bind).is_err());
+                assert_eq!(db::jobs(&c).unwrap()[0].phase, "held");
+                set_stock(&c, selected, stock.id, "白").unwrap();
+                db::resume(&mut c, &id, &bind).unwrap();
+                while db::jobs(&c).unwrap()[0].phase != "finished" {
+                    assert!(!worker.is_finished());
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            worker.abort();
+        });
+        assert!(stations[0].1.lock().unwrap().is_empty());
+        assert_eq!(*stations[1].1.lock().unwrap(), [7]);
+        assert_eq!(
+            db::jobs(&c).unwrap()[0].machine.as_deref(),
+            Some(stations[1].0.as_str())
+        );
+    }
+
     #[test]
     fn material_routes_to_the_correct_queue_and_dual_transport_writes_once() {
         let dir = tempfile::tempdir().unwrap();

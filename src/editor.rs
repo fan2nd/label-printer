@@ -138,6 +138,7 @@ mod tests {
     fn field(kind: Kind) -> Field {
         Field {
             detail_fields: Vec::new(),
+            breaks: Default::default(),
             adaptive: false,
             rotation: 0,
             stroke_dots: 1,

@@ -60,6 +60,7 @@ pub fn import(path: &Path, view_size: (u32, u32)) -> Result<Field, String> {
     let (w, h) = fit(width, height, mw, mh);
     Ok(Field {
         detail_fields: Vec::new(),
+        breaks: Default::default(),
         adaptive: false,
         rotation: 0,
         stroke_dots: 1,
@@ -183,6 +184,7 @@ mod tests {
         let scaled = editor::transform(&field, editor::Gesture::Resize, 8, 4);
         assert_eq!((scaled.w, scaled.h), (16, 12));
         let template = Template {
+            area: Default::default(),
             id: uuid::Uuid::new_v4(),
             name: "测试".into(),
             media,

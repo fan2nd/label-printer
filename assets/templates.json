@@ -809,6 +809,7 @@
   },
   {
     "name": "P0 元器件 · 左侧 18 mm",
+    "area": {"kind":"edge","edge":"left","mm":18},
     "values": {
       "型号": "RP2354A",
       "品牌": "",

@@ -1,3 +1,4 @@
+pub(crate) mod layout_controls;
 use crate::core::{self, Field, Kind, Media, Sequence, Template};
 use crate::{
     device::{Device, Model},
@@ -8,8 +9,22 @@ use crate::{
     workbook::{open_workbook, Workbook},
 };
 use dioxus::prelude::*;
+use layout_controls::{AreaPicker, BreakEditor};
 use std::sync::Arc;
 use tokio::sync::Mutex;
+
+type RecordBreaks = std::collections::BTreeMap<(uuid::Uuid, usize, uuid::Uuid, String), Vec<usize>>;
+
+fn record_template(mut template: Template, index: usize, overrides: &RecordBreaks) -> Template {
+    for f in &mut template.elements {
+        for ((_, _, _, value), points) in overrides.iter().filter(|((id, n, element, _), _)| {
+            *id == template.id && *n == index && *element == f.id
+        }) {
+            f.breaks.insert(value.clone(), points.clone());
+        }
+    }
+    template
+}
 
 struct DataFile {
     name: String,
@@ -204,6 +219,9 @@ pub fn App() -> Element {
     let mut view_turns = use_signal(|| 0_u8);
     let mut page = use_signal(|| 0usize);
     let mut field = use_signal(|| 0usize);
+    let mut record_breaks = use_signal(RecordBreaks::new);
+    let mut editing_breaks =
+        use_signal(|| None::<(uuid::Uuid, usize, uuid::Uuid, String, Option<Vec<usize>>)>);
     let mut canvas_pixels = use_signal(|| (0.0, 0.0));
     let mut drag = use_signal(|| None::<CanvasDrag>);
     let mut notice = use_signal(|| {
@@ -392,6 +410,13 @@ pub fn App() -> Element {
     let label_count = records().unwrap_or(0);
     let current_page = page().min(label_count.saturating_sub(1));
     let number = current_page + 1;
+    let effective_template = use_memo(move || {
+        record_template(
+            template(),
+            page().min(records().unwrap_or(0).saturating_sub(1)),
+            &record_breaks.read(),
+        )
+    });
     let preview = use_memo(move || {
         let n = records()?;
         let index = page().min(n - 1);
@@ -408,14 +433,14 @@ pub fn App() -> Element {
             pad: pad(),
         };
         seq.at(index)
-            .and_then(|serial| core::render_svg(&template.read(), row, &serial))
+            .and_then(|serial| core::render_svg(&effective_template.read(), row, &serial))
             .map_err(|e| format!("第 {} 张：{e}", index + 1))
     });
     let decision = move |svg: &str| -> Result<u8, String> {
         let stock = &template.read().media;
         let profile = quality_profile.read();
         let p = profile.as_ref().ok_or("请选择纸材校准记录。")?;
-        let page = Model::P2.rasterize(svg, stock)?;
+        let page = Model::P2.rasterize_in_area(svg, stock, template.read().area)?;
         crate::quality::recommend(p, stock, &page, svg)
     };
     let current_level = use_memo(move || {
@@ -476,7 +501,7 @@ pub fn App() -> Element {
         }
         .at(idx)
         .unwrap_or_else(|_| "{seq}".into());
-        template
+        effective_template
             .read()
             .elements
             .iter()
@@ -494,10 +519,10 @@ pub fn App() -> Element {
         let draft = template.read();
         let model = selected_model();
         match &*preview.read() {
-            Ok(svg) => model.preview_png(svg, &draft.media),
+            Ok(svg) => model.preview_in_area(svg, &draft.media, draft.area),
             Err(_) => {
                 let svg = core::draft_svg(&draft.media, &canvas_items.read());
-                model.preview_png(&svg, &draft.media)
+                model.preview_in_area(&svg, &draft.media, draft.area)
             }
         }
     });
@@ -518,6 +543,21 @@ pub fn App() -> Element {
         .read()
         .get(field())
         .map(|(item, _)| item.clone());
+    let selected_crosses_area = chosen.as_ref().is_some_and(|item| {
+        let area = template.read().area;
+        if area.is_full() {
+            return false;
+        }
+        let Ok(rect) = area.paper_rect(&media, model) else {
+            return false;
+        };
+        let (width, height) = item.footprint();
+        let (x, y) = (item.x.saturating_sub(i64::from(feed_shift)), item.y);
+        x < i64::from(rect.x)
+            || y < i64::from(rect.y)
+            || x.saturating_add(i64::from(width)) > i64::from(rect.x + rect.w)
+            || y.saturating_add(i64::from(height)) > i64::from(rect.y + rect.h)
+    });
     let remove_corner = chosen.as_ref().map(|item| {
         let left = (item.x as f64 - f64::from(feed_shift)) / f64::from(w);
         let (width, height) = item.footprint();
@@ -615,12 +655,16 @@ pub fn App() -> Element {
             })
             .filter_map(|p| {
                 let svg = core::render_svg(&p.template, &p.values, "0001").ok()?;
-                let png = Model::P0.preview_png(&svg, &p.template.media).ok()?;
+                let png = Model::P0
+                    .preview_in_area(&svg, &p.template.media, p.template.area)
+                    .ok()?;
                 Some((p.template.id, png))
             })
             .collect::<std::collections::BTreeMap<_, _>>()
     });
     let mut load_template = move |item: Template, defaults: core::Row| {
+        editing_breaks.set(None);
+        record_breaks.write().clear();
         let is_parts = |t: &Template| t.elements.iter().any(|f| !f.detail_fields.is_empty());
         if is_parts(&item) && is_parts(&template.peek()) {
             template.set(item);
@@ -652,43 +696,97 @@ pub fn App() -> Element {
         PrintJob::new(PrintScope::Batch, label_count, copy_count).map_or(0, |job| job.len());
     let batch_valid = total > 0;
     let can_print = supported_media && !is_busy && !printing() && label_count > 0;
+    let mut start_breaks = move |i: usize| {
+        let doc = effective_template();
+        let Some(f) = doc.elements.get(i) else { return };
+        if f.detail_fields.is_empty() {
+            select_item(i);
+            return;
+        }
+        let row = batch_rows()
+            .ok()
+            .and_then(|rows| rows.get(current_page).cloned())
+            .unwrap_or_default();
+        let seq = Sequence {
+            start: start(),
+            step: step(),
+            pad: pad(),
+        }
+        .at(current_page)
+        .unwrap_or_default();
+        let Ok(value) = core::materialize(&f.text, &row, &seq) else {
+            return;
+        };
+        if value.chars().count() < 2 {
+            select_item(i);
+            return;
+        }
+        if editing_breaks
+            .peek()
+            .as_ref()
+            .is_some_and(|(id, n, fid, v, _)| {
+                *id == doc.id && *n == current_page && *fid == f.id && *v == value
+            })
+        {
+            return;
+        }
+        let key = (doc.id, current_page, f.id, value.clone());
+        let previous = record_breaks.read().get(&key).cloned();
+        editing_breaks.set(Some((doc.id, current_page, f.id, value, previous)));
+        compact_pane.set("画布");
+    };
     let mut open_manual = move |scope: PrintScope| {
         let Some(job) = PrintJob::new(scope, label_count, copy_count) else {
             return;
         };
-        let records = match scope {
-            PrintScope::Current(_) => preview().map(|svg| vec![svg]),
-            PrintScope::Batch => {
-                batch_rows
-                    .read()
-                    .as_ref()
-                    .map_err(Clone::clone)
-                    .and_then(|rows| {
-                        core::preflight(
-                            &template.read(),
-                            rows,
-                            count(),
-                            Sequence {
-                                start: start(),
-                                step: step(),
-                                pad: pad(),
-                            },
-                        )
-                    })
+        let rows = match batch_rows() {
+            Ok(r) => r,
+            Err(e) => {
+                notice.set((e, true));
+                return;
             }
         };
-        match records {
-            Ok(records) => manual.set(Some(Arc::new(crate::service::manual::Draft {
-                model,
-                media: template.peek().media.clone(),
-                title: template.peek().name.clone(),
-                records,
-                copies: job.copies,
-                proof: matches!(scope, PrintScope::Current(_)),
-                turns,
-            }))),
-            Err(e) => notice.set((e, true)),
+        let seq = Sequence {
+            start: start(),
+            step: step(),
+            pad: pad(),
+        };
+        let indices = match scope {
+            PrintScope::Current(i) => i..i + 1,
+            PrintScope::Batch => 0..label_count,
+        };
+        let mut record_inputs = Vec::new();
+        let mut records = Vec::new();
+        for i in indices {
+            let t = record_template(template(), i, &record_breaks.read());
+            let row = rows.get(i).cloned().unwrap_or_default();
+            let serial = match seq.at(i) {
+                Ok(s) => s,
+                Err(e) => {
+                    notice.set((e, true));
+                    return;
+                }
+            };
+            match core::render_svg(&t, &row, &serial) {
+                Ok(svg) => records.push(svg),
+                Err(e) => {
+                    notice.set((format!("第 {} 张：{e}", i + 1), true));
+                    return;
+                }
+            }
+            record_inputs.push((t, row, serial));
         }
+        manual.set(Some(Arc::new(crate::service::manual::Draft {
+            model,
+            media: template.peek().media.clone(),
+            area: template.peek().area,
+            title: template.peek().name.clone(),
+            records,
+            record_inputs,
+            copies: job.copies,
+            proof: matches!(scope, PrintScope::Current(_)),
+            turns,
+        })));
     };
     let mut open_batch = open_manual;
     let mut start_drag = move |event: PointerEvent, index: usize, mode: Gesture| {
@@ -706,7 +804,8 @@ pub fn App() -> Element {
             return;
         }
         let point = event.client_coordinates();
-        select_item(index);
+        field.set(index);
+        inspector_tab.set("属性");
         drag.set(Some(CanvasDrag {
             pointer: event.pointer_id(),
             index,
@@ -735,7 +834,7 @@ pub fn App() -> Element {
                     drag.set(None);
                     if !busy() && template.read().elements.get(active.index).is_some_and(|f|f.id == active.id) {
                         let (dx,dy) = active.delta_at(&event);
-                        edit_position(template,canvas_items,active.index,active.mode,dx,dy);
+                        if dx==0 && dy==0 && active.mode==Gesture::Move {start_breaks(active.index);} else {edit_position(template,canvas_items,active.index,active.mode,dx,dy);}
                     }
                 }
             },
@@ -747,7 +846,7 @@ pub fn App() -> Element {
                 }
             }
             if let Some(r)=auto_preview(){
-                crate::service::panel::Review{initial:r,editable:true,on_close:move |_|auto_preview.set(None),on_apply:move |r|match crate::service::db::open().and_then(|mut c|crate::service::db::submit_from(&mut c,&r,"桌面")){Ok(_)=>{auto_preview.set(None);notice.set(("已加入打印队列".into(),false))},Err(e)=>notice.set((e,true))}}
+                crate::service::panel::Review{initial:r,editable:true,on_close:move |_|auto_preview.set(None),on_apply:move |result|match result{Ok(_)=>{auto_preview.set(None);notice.set(("已加入打印队列".into(),false))},Err(e)=>notice.set((e,true))}}
             }else if device_panel(){
                 crate::service::panel::Center {open:device_panel,notice,
                     on_target:move |m:crate::service::db::Machine|{
@@ -814,7 +913,7 @@ pub fn App() -> Element {
                                         let w = w.min(across).max(1);
                                         let h = h.min(down).max(1);
                                         let offset = 4 + 8 * (i as u32 % 8);
-                                        let mut item=Field {detail_fields:Vec::new(),adaptive:false, rotation:0,stroke_dots:1,filled:false,id:uuid::Uuid::new_v4(), picture:None, kind, text: text.into(), x:0, y:0, w, h, font_family:None,font_size:(kind == Kind::Text).then_some(22), module_size:matches!(kind, Kind::Barcode | Kind::Qr).then_some(2)};
+                                        let mut item=Field {detail_fields:Vec::new(), breaks: Default::default(),adaptive:false, rotation:0,stroke_dots:1,filled:false,id:uuid::Uuid::new_v4(), picture:None, kind, text: text.into(), x:0, y:0, w, h, font_family:None,font_size:(kind == Kind::Text).then_some(22), module_size:matches!(kind, Kind::Barcode | Kind::Qr).then_some(2)};
                                         editor::insert_in_view(&mut item,m.canvas_size(),turns,offset,model.preview_feed_shift(&m));template.write().elements.push(item);
                                         select_item(i);
                                     }, svg {view_box:"0 0 24 24","aria-hidden":"true",path { d:icon }} span {"{label}"} }
@@ -915,11 +1014,12 @@ pub fn App() -> Element {
 
                         if model==Model::P2 && p2_density()==0 {span {class:"muted",title:current_level().err().unwrap_or_default(),match current_level(){Ok(l)=>rsx!{"本页浓度 {l}"},Err(_)=>rsx!{"本页需手选"}}}}
                         div { class:"actions",
+                            AreaPicker {area:template.read().area,model,media:media.clone(),on_change:move|v|{if let Err(e)=template.write().set_print_area(v,model){notice.set((e,true));}}}
                             button { r#type:"button", title:"顺时针旋转编辑视图 90°", onclick:move |_| view_turns.set((view_turns() + 1) % 4), "出纸 {arrow} · 旋转" }
                         button{disabled:is_busy || !supported_media,onclick:move |_|{
-                            let t=template();let row=batch_rows.read().as_ref().ok().and_then(|v|v.get(current_page)).cloned().unwrap_or_default();
+                            let t=effective_template();let row=batch_rows.read().as_ref().ok().and_then(|v|v.get(current_page)).cloned().unwrap_or_default();
                             let seq=Sequence{start:start(),step:step(),pad:pad()}.at(current_page).unwrap_or_default();
-                            auto_preview.set(Some(crate::service::Request{model:Some(model),port:None,transport:None,job_id:uuid::Uuid::new_v4(),sequence:seq,device:device_key().parse().ok(),media:Some(t.media.id),material:String::new(),title:t.name.clone(),fields:row,qr:None,barcode:None,image:None,template:Some(t),allow_split:false,copies:1,density:(model==Model::P2 && p2_density()>0).then_some(p2_density()),raster:None}));
+                            auto_preview.set(Some(crate::service::Request{area:None,model:Some(model),port:None,transport:None,job_id:uuid::Uuid::new_v4(),sequence:seq,device:device_key().parse().ok(),media:Some(t.media.id),material:String::new(),title:t.name.clone(),fields:row,qr:None,barcode:None,image:None,template:Some(t),allow_split:false, breaks: Default::default(),copies:1,density:(model==Model::P2 && p2_density()>0).then_some(p2_density()),raster:None}));
                         },"自动排版"}
                         button { r#type:"button", disabled:!can_print || invalid_page, onclick:move |_| {open_manual(PrintScope::Current(current_page))}, "试打当前页" }
                         }
@@ -929,11 +1029,6 @@ pub fn App() -> Element {
                             div { class:"dot-viewport",
                                 div { class:"label-sheet",
                                     style:"--sheet-ratio:{view_ratio};aspect-ratio:{view_w}/{view_h}",
-                                    if let Some(f)=template.read().elements.get(field()).filter(|f|!f.detail_fields.is_empty() && f.w<w) {
-                                        div {class:"layout-guide",style:"width:{100.0*f64::from(w)/f64::from(view_w)}%;height:{100.0*f64::from(h)/f64::from(view_h)}%;transform:translate(-50%,-50%) rotate({angle}deg)",
-                                            span {style:"left:{100.0*f.x as f64/f64::from(w)}%;width:{100.0*f64::from(f.w)/f64::from(w)}%", "{f.w as f64 * 25.4 / media.dpi as f64:.0} mm"}
-                                        }
-                                    }
                                     div { id:"label-canvas", class:"label-canvas", style:"{paper_outline};position:absolute;left:50%;top:50%;width:{100.0*f64::from(w)/f64::from(view_w)}%;height:{100.0*f64::from(h)/f64::from(view_h)}%;transform:translate(-50%,-50%) rotate({angle}deg)", "aria-label":"标签画布",
                                         "data-w":"{w}", "data-h":"{h}", "data-disabled":"{is_busy}",
                                         onresize:move |event| {
@@ -943,6 +1038,11 @@ pub fn App() -> Element {
                                         },
                                         if let Ok(src) = &*dot_preview.read() {
                                             img { class:"dot-print", src:"{src}", draggable:false, alt:"标签打印效果" }
+                                        }
+                                        if template.read().area != crate::area::PrintArea::Full {
+                                            if let Ok(rect)=template.read().area.paper_rect(&media,model) {
+                                                div {class:"print-area-guide","aria-hidden":"true",style:"left:{100.0*f64::from(rect.x)/f64::from(w)}%;top:{100.0*f64::from(rect.y)/f64::from(h)}%;width:{100.0*f64::from(rect.w)/f64::from(w)}%;height:{100.0*f64::from(rect.h)/f64::from(h)}%"}
+                                            }
                                         }
                                         for (i,(item,valid)) in canvas_items.read().iter().map(|(item, art)| {
                                             let bounds = match drag().filter(|d| d.id == item.id) {
@@ -960,7 +1060,7 @@ pub fn App() -> Element {
                                                 "data-index":"{i}", "data-x":"{item.x}", "data-y":"{item.y}", "data-w":"{item.w}", "data-h":"{item.h}",
                                                 style:"left:{100.0 * (item.x as f64 - f64::from(feed_shift)) / f64::from(w)}%;top:{100.0 * item.y as f64 / f64::from(h)}%;width:{100.0 * f64::from(item.footprint().0.max(1)) / f64::from(w)}%;height:{100.0 * f64::from(item.footprint().1.max(1)) / f64::from(h)}%",
                                                 onpointerdown:move |event| start_drag(event,i,Gesture::Move),
-                                                onclick:move |_| select_item(i),
+                                                onclick:move |_| {field.set(i);inspector_tab.set("属性");start_breaks(i);},
                                                 onkeydown:move |event| {
                                                     let unit: i32=if event.modifiers().shift() {10} else {1};
                                                     let (sx,sy)=match event.key() {Key::ArrowLeft=>(-unit,0),Key::ArrowRight=>(unit,0),Key::ArrowUp=>(0,-unit),Key::ArrowDown=>(0,unit),_=>return};
@@ -980,6 +1080,23 @@ pub fn App() -> Element {
                                                 if field() == i && item.kind != Kind::Text {
                                                     span { class:"resize-handle", onpointerdown:move |event| start_drag(event,i,Gesture::Resize), title:if item.kind==Kind::Line {"拖动调整长度"}else{"拖动缩放"},style:if item.kind!=Kind::Line {""}else if (item.rotation+angle)%180==0 {"cursor:ew-resize"}else{"cursor:ns-resize"}, "aria-hidden":"true" }
                                                 }
+                                            }
+                                        }
+                                        if let Some((tid,idx,fid,value,_))=editing_breaks().filter(|(id,n,_,_,_)|*id==template.read().id && *n==current_page) {
+                                            {let doc=effective_template();let row=batch_rows().ok().and_then(|r|r.get(idx).cloned()).unwrap_or_default();
+                                             let seq=Sequence{start:start(),step:step(),pad:pad()}.at(idx).unwrap_or_default();
+                                             let data=doc.elements.iter().find(|f|f.id==fid).and_then(|f|{
+                                                let (lines,size)=core::part_plan(f,&row,&seq).ok()?;
+                                                let mut rects=core::part_line_rects(f,&row,&seq).ok()?;
+                                                for r in &mut rects{r[0]-=i64::from(feed_shift);}
+                                                Some((lines,size,rects,f.rotation,f.font_family.clone(),crate::breaks::allowed(&f.breaks,&value)))
+                                             });
+                                             if let Some((lines,size,rects,rotation,font,points))=data{
+                                                let key=(tid,idx,fid,value.clone());
+                                                rsx!{svg{class:"canvas-breaks",view_box:"0 0 {w} {h}",preserve_aspect_ratio:"none",
+                                                    layout_controls::DotGaps{value,lines,rects,rotation,size,font,points:points.clone(),on_toggle:move |i|{record_breaks.write().insert(key.clone(),layout_controls::toggle_point(points.clone(),i));}}
+                                                }}
+                                             } else {rsx!{}}
                                             }
                                         }
                                     }
@@ -1022,7 +1139,22 @@ pub fn App() -> Element {
                     } else if let Some(reason) = validation.or_else(|| dot_preview.read().as_ref().err().cloned()) {
                         p { class: "error inline", "{reason}" }
                     }
+                    if let Some((tid,idx,fid,value,previous))=editing_breaks().filter(|(id,n,_,_,_)|*id==template.read().id && *n==current_page) {
+                        {let context=effective_template();let row=batch_rows().ok().and_then(|r|r.get(idx).cloned()).unwrap_or_default();
+                         let serial=Sequence{start:start(),step:step(),pad:pad()}.at(idx).unwrap_or_default();
+                         if let Some(f)=context.elements.iter().find(|f|f.id==fid && core::materialize(&f.text,&row,&serial).ok().as_ref()==Some(&value)) {
+                             let key=(tid,idx,fid,value.clone());let reset_key=key.clone();
+                             let summary=core::part_plan(f,&row,&serial).map(|(lines,size)|format!("第 {} / {} 条 · {} 行 · {} 点",idx+1,label_count,lines.len(),size)).unwrap_or_default();
+                             let points=crate::breaks::allowed(&f.breaks,&value);
+                             rsx!{BreakEditor{key:"{fid}:{idx}:{value}", value:value.clone(),current:points,summary,
+                                 on_change:move|v|{record_breaks.write().insert(key.clone(),v);},
+                                 on_cancel:move |_|{if let Some(v)=&previous{record_breaks.write().insert(reset_key.clone(),v.clone());}else{record_breaks.write().remove(&reset_key);}editing_breaks.set(None);},
+                                 on_done:move |_|editing_breaks.set(None)}}
+                         }else{rsx!{}}
+                        }
+                    }
                     if !outside.read().is_empty() { p {class:"muted", "有 {outside.read().len()} 个元素超出可打印区域，实物可能印不全。"} }
+                    if selected_crosses_area {p {class:"muted",role:"status","所选元素超出打印范围，范围外留白。"}}
                     if let Some(reason)=overlap() {p {class:"muted", "{reason}"}}
                 }
                 aside { class: "inspector",
@@ -1261,7 +1393,7 @@ pub fn App() -> Element {
                             }, "复制为新模板" }
                             button { r#type: "button", disabled: is_busy, onclick: move |_| {
                                 let media = template.read().media.clone();
-                                let draft = Template {id:uuid::Uuid::new_v4(),name:storage::available_name("未命名模板", &library.read()), media, elements:Vec::new()};
+                                let draft = Template {area:Default::default(),id:uuid::Uuid::new_v4(),name:storage::available_name("未命名模板", &library.read()), media, elements:Vec::new()};
                                 view_turns.set(0);values.set(core::Row::new()); template.set(draft); field.set(0); page.set(0);
                                 notice.set(("已新建空白模板。".to_string(), false));
                             }, "新建空白" }
@@ -1325,7 +1457,7 @@ pub fn App() -> Element {
                                         match tokio::task::spawn_blocking(move || DataFile::open(&path)).await {
                                             Ok(Ok(file)) => {
                                                 data_file.set(Some(file));
-                                                csv_text.set(String::new());
+                                                csv_text.set(String::new());editing_breaks.set(None);record_breaks.write().clear();
                                                 bindings.write().clear();
                                                 page.set(0);
                                                 notice.set((String::new(), false));
@@ -1339,7 +1471,7 @@ pub fn App() -> Element {
                             }, "导入表格" }
                             if using_table {
                                 button { r#type:"button", disabled:is_busy, onclick:move |_| {
-                                    data_file.set(None); csv_text.set(String::new()); bindings.write().clear(); page.set(0);
+                                    data_file.set(None); csv_text.set(String::new());editing_breaks.set(None);record_breaks.write().clear(); bindings.write().clear(); page.set(0);
                                 }, "移除数据" }
                             }
                         }
@@ -1358,6 +1490,7 @@ pub fn App() -> Element {
                                         if let Some(file) = data_file.write().as_mut() {
                                             file.sheet = sheet;
                                             file.table = result;
+                                            editing_breaks.set(None);record_breaks.write().clear();
                                         }
                                         bindings.write().clear();
                                         page.set(0);
@@ -1371,7 +1504,7 @@ pub fn App() -> Element {
                             details {
                                 summary { "粘贴 CSV" }
                                 label { "CSV 数据", textarea { rows:3, disabled:is_busy, spellcheck:false, value:"{csv_text}", placeholder:"名称,编号",
-                                    oninput:move |e| { csv_text.set(e.value()); bindings.write().clear(); page.set(0); }
+                                    oninput:move |e| { csv_text.set(e.value());editing_breaks.set(None);record_breaks.write().clear(); bindings.write().clear(); page.set(0); }
                                 } }
                             }
                         }

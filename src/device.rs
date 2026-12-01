@@ -43,6 +43,39 @@ impl Model {
         }
     }
 
+    pub fn rasterize_in_area(
+        self,
+        svg: &str,
+        media: &Media,
+        area: crate::area::PrintArea,
+    ) -> Result<Vec<u8>, String> {
+        let mut packed = self.rasterize(svg, media)?;
+        area.mask(&mut packed, media, self)?;
+        Ok(packed)
+    }
+    pub fn preview_in_area(
+        self,
+        svg: &str,
+        media: &Media,
+        area: crate::area::PrintArea,
+    ) -> Result<String, String> {
+        if area.is_full() {
+            return self.preview_png(svg, media);
+        }
+        let (packed, head) = if self.supports(media) {
+            (
+                self.rasterize_in_area(svg, media, area)?,
+                self.head_dots().unwrap(),
+            )
+        } else {
+            let head = media.printable_width_dots;
+            let mut packed = raster::pack_rotated(svg, media, head, 0, media.effective_cut())?;
+            area.mask_on_head(&mut packed, media, self, head)?;
+            (packed, head)
+        };
+        raster::preview_png(&packed, media, head)
+    }
+
     /// Subtract this offset from layout X to locate the same dot on the display.
     pub fn preview_feed_shift(self, media: &Media) -> u32 {
         if self == Self::N1 && media.is_known_n1() {

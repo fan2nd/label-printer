@@ -53,6 +53,8 @@ pub struct Preset {
 pub fn presets() -> &'static [Preset] {
     #[derive(Deserialize)]
     struct Entry {
+        #[serde(default)]
+        area: crate::area::PrintArea,
         name: String,
         id: uuid::Uuid,
         media_id: uuid::Uuid,
@@ -72,6 +74,7 @@ pub fn presets() -> &'static [Preset] {
                     .expect("内置模板引用了未知耗材");
                 Preset {
                     template: Template {
+                        area: entry.area,
                         id: entry.id,
                         name: entry.name,
                         media: media.clone(),
@@ -147,6 +150,8 @@ struct ImportTemplate {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ImportPayload {
+    #[serde(default)]
+    area: crate::area::PrintArea,
     #[serde(default)]
     id: uuid::Uuid,
     name: String,
@@ -252,6 +257,7 @@ pub fn import_template(path: &Path) -> Result<Template, String> {
     debug_assert_eq!(parsed.format, TEMPLATE_FORMAT);
     debug_assert_eq!(parsed.version, header.version);
     let mut template = Template {
+        area: parsed.template.area,
         id: parsed.template.id,
         name: parsed.template.name,
         media: parsed.template.media,
