@@ -24,12 +24,6 @@ enum Action {
     },
     /// 查看样张项目的字段名及可用评价
     Items,
-    /// 按当前纸材评价分析一张标签
-    Recommend {
-        profile: Uuid,
-        #[command(flatten)]
-        content: crate::cli::Content,
-    },
     /// 设置一个样张项目的评价
     Rate {
         profile: Uuid,
@@ -70,12 +64,6 @@ impl QualityArgs {
                 for (i, key) in ITEMS.iter().enumerate() {
                     println!("{key}\t{}\t{}", LABELS[i], choices(i).join(" / "));
                 }
-            }
-            Action::Recommend { profile, content } => {
-                let (svg, m, area) = content.render(Model::P2)?;
-                let p = get(profile)?;
-                let d = recommend(&p, &m, &Model::P2.rasterize_in_area(&svg, &m, area)?, &svg)?;
-                println!("推荐浓度 {d}");
             }
             Action::List => {
                 for p in profiles()? {
@@ -166,7 +154,7 @@ impl QualityArgs {
                     .map_err(|e| e.to_string())?
                     .block_on(async {
                         let mut d = Model::P2
-                            .connect(matches!(transport, crate::cli::Transport::Usb), None)
+                            .connect(matches!(transport, crate::cli::Transport::Usb))
                             .await?;
                         let result = async {
                             for l in LEVELS

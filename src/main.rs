@@ -20,11 +20,11 @@ mod p2;
 mod picture;
 #[cfg(any(feature = "desktop", test))]
 mod print_job;
-#[cfg(feature = "ble")]
-mod printer;
+
 #[cfg(feature = "desktop")]
 mod quality;
 mod raster;
+mod retired;
 #[cfg(feature = "desktop")]
 mod service;
 mod stock;
@@ -32,12 +32,17 @@ mod storage;
 mod symbol;
 mod table;
 mod text_layout;
+mod thermal_font;
 #[cfg(feature = "desktop")]
 mod ui;
 mod workbook;
 
 #[cfg(feature = "desktop")]
 fn main() {
+    if let Err(e) = storage::path("").and_then(|dir| retired::clean_library(&dir)) {
+        eprintln!("清理旧机型数据失败：{e}");
+        std::process::exit(1);
+    }
     if std::env::args_os().nth(1).is_some_and(|first| {
         !(cfg!(target_os = "macos") && first.to_string_lossy().starts_with("-psn_"))
     }) {
@@ -60,13 +65,15 @@ fn main() {
     use dioxus::desktop::{Config, LogicalSize, WindowBuilder};
     dioxus::LaunchBuilder::desktop()
         .with_cfg(
-            Config::new().with_window(
-                WindowBuilder::new()
-                    .with_title(env!("CARGO_PKG_NAME"))
-                    .with_maximized(true)
-                    .with_inner_size(LogicalSize::new(1240.0, 830.0))
-                    .with_min_inner_size(LogicalSize::new(520.0, 560.0)),
-            ),
+            Config::new()
+                .with_exits_when_last_window_closes(true)
+                .with_window(
+                    WindowBuilder::new()
+                        .with_title(env!("CARGO_PKG_NAME"))
+                        .with_maximized(true)
+                        .with_inner_size(LogicalSize::new(1240.0, 830.0))
+                        .with_min_inner_size(LogicalSize::new(520.0, 560.0)),
+                ),
         )
         .launch(ui::App);
 }

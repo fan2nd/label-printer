@@ -32,7 +32,7 @@ fn main() {
         yaml_serde::from_str(&yaml).expect("解析 assets/labels.yaml");
     let mut generated = String::from("vec![\n");
     let mut ids = BTreeSet::new();
-    for model in [Model::N1, Model::P2, Model::P0] {
+    for model in [Model::P2, Model::P0] {
         let entries = catalog
             .get(&model)
             .filter(|e| !e.is_empty())

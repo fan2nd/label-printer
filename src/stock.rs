@@ -1,7 +1,6 @@
 use serde::Deserialize;
 
 pub const DPI: u32 = 203;
-pub const N1_HEAD_DOTS: u32 = 96;
 pub const P2_HEAD_DOTS: u32 = 384;
 pub const MAX_MEDIA_LENGTH_DOTS: u32 = 1600;
 
@@ -14,23 +13,20 @@ pub fn dots_at(mm: u16, dpi: u32) -> u32 {
 )]
 pub enum Model {
     #[default]
-    N1,
     P2,
     P0,
 }
 
 impl Model {
     /// Clockwise quarter-turns from paper coordinates (first feed row at left) to reading view.
-    pub fn reading_turns(self, (along, across): (u32, u32)) -> u8 {
+    pub fn reading_turns(self, _: (u32, u32)) -> u8 {
         match self {
             Self::P2 => 1,
             Self::P0 => 0,
-            Self::N1 => u8::from(across > along),
         }
     }
     pub fn head_dots(self) -> Option<u32> {
         match self {
-            Self::N1 => Some(N1_HEAD_DOTS),
             Self::P2 => Some(P2_HEAD_DOTS),
             Self::P0 => Some(96),
         }

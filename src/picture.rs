@@ -5,7 +5,7 @@ use image::{
     GrayImage, ImageReader, Luma,
 };
 use serde::{Deserialize, Serialize};
-use std::{io::Cursor, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Picture {
@@ -61,7 +61,6 @@ pub fn import(path: &Path, view_size: (u32, u32)) -> Result<Field, String> {
     Ok(Field {
         detail_fields: Vec::new(),
         breaks: Default::default(),
-        adaptive: false,
         rotation: 0,
         stroke_dots: 1,
         filled: false,
@@ -87,9 +86,6 @@ pub fn import(path: &Path, view_size: (u32, u32)) -> Result<Field, String> {
 }
 
 impl Picture {
-    pub fn size(&self) -> (u32, u32) {
-        (self.width, self.height)
-    }
     pub fn validate(&self) -> Result<(), String> {
         if !(1..=MAX_MEDIA_LENGTH_DOTS).contains(&self.width)
             || !(1..=MAX_MEDIA_WIDTH_DOTS).contains(&self.height)
@@ -130,22 +126,51 @@ impl Picture {
                 bits[y as usize * stride + x as usize / 8] |= 0x80 >> (x % 8);
             }
         }
-        let mut out = Cursor::new(Vec::new());
-        {
-            let mut enc = png::Encoder::new(&mut out, w, h);
-            enc.set_color(png::ColorType::Indexed);
-            enc.set_depth(png::BitDepth::One);
-            enc.set_palette(vec![255, 255, 255, 0, 0, 0]);
-            enc.set_trns(vec![0, 255]);
-            let mut writer = enc.write_header().map_err(|_| "无法生成图片。")?;
-            writer
-                .write_image_data(&bits)
-                .map_err(|_| "无法生成图片。")?;
-            writer.finish().map_err(|_| "无法生成图片。")?;
-        }
-        let data = STANDARD.encode(out.into_inner());
-        Ok(format!("<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='{w}' height='{h}'><image width='{w}' height='{h}' xlink:href='data:image/png;base64,{data}'/></svg>"))
+        let image = monochrome_image(w, h, &bits)?;
+        Ok(format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}'>{image}</svg>"
+        ))
     }
+}
+
+/// Embed packed printer dots as black ink on a transparent background.
+pub(crate) fn monochrome_image(w: u32, h: u32, bits: &[u8]) -> Result<String, String> {
+    // A long, partially visible text field can extend well beyond the stock. Keep
+    // each embedded PNG small enough to decode without expanding the whole line to RGBA.
+    if w <= MAX_MEDIA_LENGTH_DOTS {
+        return monochrome_strip(0, w, h, bits);
+    }
+    let stride = w.div_ceil(8) as usize;
+    let mut images = String::new();
+    for x in (0..w).step_by(MAX_MEDIA_LENGTH_DOTS as usize) {
+        let width = (w - x).min(MAX_MEDIA_LENGTH_DOTS);
+        let offset = (x / 8) as usize;
+        let bytes = width.div_ceil(8) as usize;
+        let mut strip = Vec::with_capacity(bytes * h as usize);
+        for row in bits.chunks_exact(stride) {
+            strip.extend_from_slice(&row[offset..offset + bytes]);
+        }
+        images.push_str(&monochrome_strip(x, width, h, &strip)?);
+    }
+    Ok(images)
+}
+
+fn monochrome_strip(x: u32, w: u32, h: u32, bits: &[u8]) -> Result<String, String> {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, w, h);
+        enc.set_color(png::ColorType::Indexed);
+        enc.set_depth(png::BitDepth::One);
+        enc.set_palette(vec![255, 255, 255, 0, 0, 0]);
+        enc.set_trns(vec![0, 255]);
+        let mut writer = enc.write_header().map_err(|_| "无法生成点阵图像。")?;
+        writer
+            .write_image_data(bits)
+            .map_err(|_| "无法生成点阵图像。")?;
+        writer.finish().map_err(|_| "无法生成点阵图像。")?;
+    }
+    let data = STANDARD.encode(out);
+    Ok(format!("<image xmlns:xlink='http://www.w3.org/1999/xlink' x='{x}' width='{w}' height='{h}' image-rendering='optimizeSpeed' xlink:href='data:image/png;base64,{data}'/>"))
 }
 
 #[cfg(all(test, feature = "desktop"))]
@@ -156,6 +181,28 @@ mod tests {
         device::Model,
         editor, storage,
     };
+
+    #[test]
+    fn long_bitmap_keeps_ink_on_both_sides_of_a_strip_boundary() {
+        let boundary = MAX_MEDIA_LENGTH_DOTS;
+        let width = boundary + 3;
+        let stride = width.div_ceil(8) as usize;
+        let mut bits = vec![0; 2 * stride];
+        bits[stride - 2] = 1;
+        bits[stride - 1] = 0x80;
+        bits[2 * stride - 1] = 0x20;
+        let image = monochrome_image(width, 2, &bits).unwrap();
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='{width}' height='2'>{image}</svg>"
+        );
+        let dots: Vec<_> = crate::raster::ink_mask(&svg)
+            .unwrap()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, on)| on.then_some(index as u32))
+            .collect();
+        assert_eq!(dots, [boundary - 1, boundary, width + boundary + 2]);
+    }
 
     #[test]
     fn imported_image_scales_dithers_inverts_and_round_trips() {
@@ -194,7 +241,7 @@ mod tests {
         storage::export_template(&path, &template).unwrap();
         assert_eq!(template, storage::import_template(&path).unwrap());
         let svg = core::render_svg(&template, &Row::new(), "1").unwrap();
-        assert!(Model::N1
+        assert!(Model::P2
             .rasterize(&svg, &template.media)
             .unwrap()
             .iter()

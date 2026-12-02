@@ -6,29 +6,24 @@ pub fn QualityPanel(
     media: Media,
     device: String,
     connection: Signal<Option<Connection>>,
-    active: Signal<Option<Profile>>,
     open: Signal<bool>,
     notice: Signal<(String, bool)>,
     busy: Signal<bool>,
-    density: Signal<u8>,
 ) -> Element {
     let mut all = use_signal(Vec::<Profile>::new);
     use_effect(move || match profiles() {
         Ok(v) => all.set(v),
         Err(e) => notice.set((e, true)),
     });
-    let initial = active.peek().clone().filter(|p| p.media == media);
-    let mut base = use_signal(|| initial.clone());
-    let mut draft = use_signal(|| {
-        initial.unwrap_or_else(|| Profile {
-            id: Uuid::new_v4(),
-            version: 1,
-            device: device.clone(),
-            media: media.clone(),
-            material: String::new(),
-            font: crate::raster::LABEL_FONT.into(),
-            scores: Default::default(),
-        })
+    let mut base = use_signal(|| None::<Profile>);
+    let mut draft = use_signal(|| Profile {
+        id: Uuid::new_v4(),
+        version: 1,
+        device: device.clone(),
+        media: media.clone(),
+        material: String::new(),
+        font: crate::raster::LABEL_FONT.into(),
+        scores: Default::default(),
     });
     let mut rating = use_signal(|| false);
     let mut group = use_signal(|| 0usize);
@@ -44,8 +39,7 @@ pub fn QualityPanel(
             .and_then(|p| p.render(&draft(), level(), sheet()))
             .map(|s| s.preview)
     });
-    let connected_name = device.clone();
-    let save_record = move |enable: bool| {
+    let mut save_record = move || {
         let p = draft();
         if p.material.trim().is_empty() || p.device.trim().is_empty() {
             notice.set(("请填写设备标识和纸材名称。".into(), true));
@@ -55,30 +49,14 @@ pub fn QualityPanel(
         match result {
             Ok(()) => {
                 base.set(Some(p.clone()));
-                if enable {
-                    if let Err(e) = remember(&connected_name, p.media.id, Some(p.id)) {
-                        notice.set((e, true));
-                        return;
-                    }
-                }
-                if active.peek().as_ref().is_some_and(|a| a.id == p.id) || enable {
-                    active.set(Some(p))
-                }
-                if enable {
-                    density.set(0);
-                    open.set(false)
-                } else {
-                    progress.set("已保存".into());
-                    if let Ok(v) = profiles() {
-                        all.set(v)
-                    }
+                progress.set("已保存".into());
+                if let Ok(v) = profiles() {
+                    all.set(v)
                 }
             }
             Err(e) => notice.set((e, true)),
         }
     };
-    let mut save_only = save_record.clone();
-    let mut enable = save_record;
     let mut print_set = move |one: bool| {
         if busy() {
             return;
@@ -160,9 +138,16 @@ pub fn QualityPanel(
             },option {value:"","新记录"} for record in all().into_iter().filter(|v|v.media==media){option{value:"{record.id}","{record.material} · {record.device}"}}}}
             label {"设备标识" input{disabled:busy()||base().is_some(),value:"{p.device}",oninput:move|e|draft.write().device=e.value()}}
             label {"纸材名称" input{disabled:busy(),value:"{p.material}",oninput:move|e|draft.write().material=e.value()}}
-            label {"样张字体" select{disabled:busy(),value:"{p.font}",onchange:move|e|{
-                let mut p=draft.write();p.font=e.value();for row in p.scores.values_mut(){for key in &ITEMS[5..9]{row.remove(*key);}}
-            },option{value:crate::raster::LABEL_FONT,"标签等宽"}option{value:"sans-serif","系统无衬线"}for f in crate::raster::font_families().iter().filter(|f|f.as_str()!=crate::raster::LABEL_FONT){option{value:"{f}","{f}"}}}}
+            label {"样张字体" crate::ui::FontPicker {
+                family:p.font.clone(), disabled:busy(), system_sans:true,
+                on_change:move|name:String| {
+                    let mut p=draft.write();
+                    p.font=name;
+                    for row in p.scores.values_mut() {
+                        for key in &ITEMS[5..9] { row.remove(*key); }
+                    }
+                },
+            }}
           }
         }
         div {class:"actions",for l in LEVELS {button {disabled:busy(),"aria-pressed":level()==l,onclick:move |_|level.set(l),"D{l}"}}}
@@ -182,7 +167,7 @@ pub fn QualityPanel(
         if count>1{div{class:"actions",button{disabled:sheet()==0,onclick:move |_|sheet-=1,"上一版"}span{"第 {sheet()+1} / {count} 版"}button{disabled:sheet()+1>=count,onclick:move |_|sheet+=1,"下一版"}}}
         if let Ok(l)=plan(){if !l.omitted.is_empty(){small{"本规格放不下：{l.omitted.iter().map(|i|LABELS[*i]).collect::<Vec<_>>().join(\"、\")}"} }}
         if !rating(){small{"D{level()} · {status}　{progress}"}}
-        footer {if rating(){span{"已评 {completed} 项"} button{onclick:move |_|save_only(false),"保存"}button{class:"primary",onclick:move |_|enable(true),"保存并启用"}}
+        footer {if rating(){span{"已评 {completed} 项"} button{class:"primary",onclick:move |_|save_record(),"保存"}}
             else{button{disabled:busy()||connection().is_none()||count==0,onclick:move |_|print_one(true),"打印当前样张"}button{class:"primary",disabled:busy()||connection().is_none()||count==0,onclick:move |_|print_set(false),"打印 {count*4} 张"}}}
       }
     }

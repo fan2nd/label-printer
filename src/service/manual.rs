@@ -3,7 +3,7 @@ use super::{db, err, Media, Model, Request, Transport};
 use db::{Machine, Result};
 use dioxus::prelude::*;
 use rusqlite::{params, Connection, TransactionBehavior};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
 #[derive(Clone, PartialEq)]
@@ -22,23 +22,10 @@ pub struct Draft {
 struct Sheet {
     pixels: Vec<u8>,
     preview: String,
-    level: Result<u8>,
+    level: u8,
 }
-fn prepare(
-    d: &Draft,
-    model: Model,
-    device: Option<&str>,
-    preference: Option<u8>,
-) -> Result<Vec<Sheet>> {
-    let profile = match (model, device, preference.unwrap_or(0)) {
-        (Model::P2, Some(id), 0) => crate::quality::preferred(id, &d.media)?,
-        _ => None,
-    };
-    let density = preference.unwrap_or(if profile.is_some() {
-        0
-    } else {
-        crate::p2::DEFAULT_DENSITY
-    });
+fn prepare(d: &Draft, model: Model, preference: Option<u8>) -> Result<Vec<Sheet>> {
+    let density = preference.unwrap_or(crate::p2::DEFAULT_DENSITY);
     d.records
         .iter()
         .enumerate()
@@ -55,16 +42,7 @@ fn prepare(
                 original_svg
             };
             let pixels = model.rasterize_in_area(svg, &d.media, d.area)?;
-            let level = if model != Model::P2 {
-                Ok(1)
-            } else if density != 0 {
-                Ok(density)
-            } else {
-                profile
-                    .as_ref()
-                    .ok_or_else(|| "缺少纸材校准记录".into())
-                    .and_then(|p| crate::quality::recommend(p, &d.media, &pixels, svg))
-            };
+            let level = if model == Model::P2 { density } else { 1 };
             let preview =
                 crate::raster::preview_png(&pixels, &d.media, model.head_dots().unwrap())?;
             Ok(Sheet {
@@ -81,7 +59,6 @@ fn enqueue(
     d: &Draft,
     machine: Option<&Machine>,
     sheets: &[Sheet],
-    levels: &BTreeMap<usize, u8>,
     transport: Option<Transport>,
 ) -> Result<String> {
     let tx = c
@@ -120,11 +97,7 @@ fn enqueue(
     )?;
     let id = id.to_string();
     for (i, s) in sheets.iter().enumerate() {
-        let level = levels
-            .get(&i)
-            .copied()
-            .map(Ok)
-            .unwrap_or_else(|| s.level.clone())?;
+        let level = s.level;
         for copy in 0..d.copies {
             tx.execute(
                 "insert into pages(job,n,pixels,level,preview) values(?,?,?,?,?)",
@@ -159,7 +132,6 @@ fn default_machine(list: &[Machine], stock: &Media) -> Option<String> {
 pub fn Confirm(
     draft: Arc<Draft>,
     initial_density: u8,
-    editor_target: String,
     on_close: EventHandler<()>,
     on_submit: EventHandler<String>,
 ) -> Element {
@@ -170,7 +142,6 @@ pub fn Confirm(
     let mut error = use_signal(String::new);
     let mut index = use_signal(|| 0usize);
     let mut transport = use_signal(|| None::<Transport>);
-    let mut levels = use_signal(BTreeMap::<usize, u8>::new);
     let mut submitted = use_signal(|| false);
     let stocks = use_hook(|| super::media_list().unwrap_or_default());
     use_future(move || async move {
@@ -188,7 +159,6 @@ pub fn Confirm(
                                 error.set("所选设备已离线，请重新选择或等待恢复".into());
                             } else {
                                 selected.set(choice);
-                                levels.write().clear();
                             }
                         }
                     }
@@ -206,10 +176,7 @@ pub fn Confirm(
         let snapshot = target();
         let draft = d();
         let searching = devices.read().is_empty();
-        let preference = snapshot
-            .as_ref()
-            .filter(|m| m.id == editor_target)
-            .map(|_| initial_density);
+        let preference = Some(initial_density);
         async move {
             if snapshot.is_none() && !searching {
                 return None;
@@ -217,13 +184,11 @@ pub fn Confirm(
             let model = snapshot.as_ref().map_or(draft.model, |m| m.model);
             let id = snapshot.map(|m| m.id);
             let key = (id.clone(), draft.area, preference);
-            let sheets = tokio::task::spawn_blocking(move || {
-                prepare(&draft, model, id.as_deref(), preference)
-            })
-            .await
-            .map_err(err)
-            .and_then(|r| r)
-            .map(Arc::new);
+            let sheets = tokio::task::spawn_blocking(move || prepare(&draft, model, preference))
+                .await
+                .map_err(err)
+                .and_then(|r| r)
+                .map(Arc::new);
             Some((key, sheets))
         }
     });
@@ -256,11 +221,7 @@ pub fn Confirm(
         })
         .map(|(_, r)| r);
     let pages = result.and_then(|r| r.as_ref().ok()).cloned();
-    let ready = pages.as_ref().is_some_and(|p| {
-        p.iter()
-            .enumerate()
-            .all(|(i, s)| s.level.is_ok() || levels.read().contains_key(&i))
-    });
+    let ready = pages.is_some();
     let (w, h) = stock.canvas_size();
     let (vw, vh) = if draft.turns % 2 == 1 { (h, w) } else { (w, h) };
     let arrow = crate::stock::feed_arrow(draft.turns);
@@ -274,10 +235,10 @@ pub fn Confirm(
         dialog{class:"dialog native-dialog manual-print","aria-label":"手动打印",onmounted:move|e|{let _=e;let _=document::eval("const d=document.querySelector('.manual-print');d.showModal();");},oncancel:move|_|on_close.call(()),
             div{class:"section-row",h2{if draft.proof{"试打当前页"}else{"批量打印"}}
             crate::ui::layout_controls::AreaPicker{media:stock.clone(),model:machine.as_ref().map(|m|m.model).unwrap_or(draft.model),area:d.read().area,
-                on_change:move|area|{ Arc::make_mut(&mut *d.write()).area=area;levels.write().clear(); }
+                on_change:move|area|{ Arc::make_mut(&mut *d.write()).area=area; }
             }}
             if list.is_empty(){p{role:"status","等待 {draft.model.name()} · 提交后自动重扫"}}
-            else {label{"打印机" select{value:"{selected}",onchange:move|e|{touched.set(true);selected.set(e.value());levels.write().clear();transport.set(None);error.set(String::new());},
+            else {label{"打印机" select{value:"{selected}",onchange:move|e|{touched.set(true);selected.set(e.value());transport.set(None);error.set(String::new());},
                 option{value:"",selected:selected().is_empty(),"选择打印机"}
                 for m in list.iter(){ {let suffix=if list.iter().filter(|v|v.alias==m.alias).count()>1{format!(" · {}",&m.id[m.id.len().saturating_sub(6)..])}else{String::new()};rsx!{option{value:"{m.id}",selected:selected()==m.id,"{m.alias}{suffix} · {stock_name(m)}"}}} }
             }}}
@@ -293,8 +254,6 @@ pub fn Confirm(
                         rect{class:"area-outline",x:"{rect.x}",y:"{rect.y}",width:"{rect.w}",height:"{rect.h}",transform:"{transform}"}}
                 }
                 if !draft.proof{div{class:"actions",button{disabled:idx==0,onclick:move |_|index.set(idx-1),"上一条"}span{"{idx+1}/{n} 条 × {draft.copies} 份"}button{disabled:idx+1>=n,onclick:move |_|index.set(idx+1),"下一条"}}}
-                if let Err(reason)=&sheets[idx].level{label{"本条浓度 · {reason}" select{value:levels.read().get(&idx).copied().unwrap_or(0).to_string(),onchange:move|e|{if let Ok(l @ 1..=15)=e.value().parse::<u8>(){levels.write().insert(idx,l);}else{levels.write().remove(&idx);}},option{value:"0","请选择"}for l in 1..=15{option{value:"{l}","{l}"}}}}}
-                if !ready && n>1{ {let missing=sheets.iter().enumerate().filter(|(i,s)|s.level.is_err()&&!levels.read().contains_key(i)).map(|(i,_)|i).collect::<Vec<_>>();let first=missing[0];rsx!{div{class:"actions",button{onclick:move |_|index.set(first),"{missing.len()} 条待选浓度"}if let Some(level)=levels.read().get(&idx).copied(){button{onclick:move |_|{for &i in &missing{levels.write().insert(i,level);}},"应用到其余待选条目"}}}}} }
             }
             if let Some(Err(e))=result{p{role:"alert","{e}"}}
             if !error().is_empty(){p{role:"alert","{error}"}}
@@ -303,7 +262,7 @@ pub fn Confirm(
                 if machine.is_none() && !devices.peek().is_empty(){return;}
                 let Some(sheets)=pages.as_ref() else{return};
                 submitted.set(true);
-                match db::open().and_then(|mut c|enqueue(&mut c,&d.read(),machine.as_ref(),sheets,&levels.read(),transport())){
+                match db::open().and_then(|mut c|enqueue(&mut c,&d.read(),machine.as_ref(),sheets,transport())){
                     Ok(id)=>on_submit.call(id),Err(e)=>{error.set(e);submitted.set(false);}
                 }
             },"{action}"}}
@@ -380,23 +339,19 @@ mod tests {
             Sheet {
                 pixels: vec![1],
                 preview: "first".into(),
-                level: Ok(1),
+                level: 1,
             },
             Sheet {
                 pixels: vec![2],
                 preview: "second".into(),
-                level: Err("待选".into()),
+                level: 5,
             },
         ];
-        let mut levels = BTreeMap::from([(1, 5)]);
-        assert!(enqueue(&mut c, &d, Some(&m), &pages, &levels, None).is_err());
+        assert!(enqueue(&mut c, &d, Some(&m), &pages, None).is_err());
         m.media = None;
-        levels.clear();
-        assert!(enqueue(&mut c, &d, Some(&m), &pages, &levels, None).is_err());
         assert_eq!(db::jobs(&c).unwrap().len(), 0);
         assert_eq!(db::machines(&c).unwrap()[0].media, None);
-        levels.insert(1, 5);
-        let id = enqueue(&mut c, &d, Some(&m), &pages, &levels, Some(Transport::Ble)).unwrap();
+        let id = enqueue(&mut c, &d, Some(&m), &pages, Some(Transport::Ble)).unwrap();
         let job = db::jobs(&c).unwrap().pop().unwrap();
         assert_eq!(
             (job.total, job.machine, job.phase.as_str()),

@@ -166,6 +166,46 @@ pub(crate) fn wrap<'a>(
     }))
 }
 
+/// Cubic 11 is drawn on a 12 ppem grid. Only automatic sizing calls this helper.
+pub(crate) fn native_sizes(min: u32, cap: u32, font: Option<&str>) -> impl Iterator<Item = u32> {
+    let grid = crate::raster::CUBIC_NATIVE_SIZE;
+    let last = if crate::raster::uses_cubic(font) {
+        cap / grid
+    } else {
+        0
+    };
+    (min.max(1).div_ceil(grid)..=last)
+        .rev()
+        .map(move |n| n * grid)
+}
+
+/// Prefer the largest native grid that fits, then use the usual measured size search.
+/// The successful probe is returned so callers can reuse its actual line breaks.
+pub(crate) fn fit_size<T>(
+    cap: u32,
+    font: Option<&str>,
+    mut probe: impl FnMut(u32) -> Result<Option<T>, String>,
+) -> Result<Option<(u32, T)>, String> {
+    for size in native_sizes(1, cap, font) {
+        if let Some(value) = probe(size)? {
+            return Ok(Some((size, value)));
+        }
+    }
+    let mut lo = 1;
+    let mut hi = cap;
+    let mut best = None;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        if let Some(value) = probe(mid)? {
+            best = Some((mid, value));
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Ok(best)
+}
+
 pub(crate) fn fit<'a>(
     value: &'a str,
     width: u32,
@@ -175,25 +215,35 @@ pub(crate) fn fit<'a>(
     manual: &[usize],
     part: bool,
 ) -> Result<Option<TextPlan<'a>>, String> {
-    let mut lo = 1;
-    let mut hi = cap;
-    let mut best = None;
-    while lo <= hi {
-        let mid = lo + (hi - lo) / 2;
-        let candidate = wrap(value, width, mid, font, manual, part)?;
-        if let Some(p) = candidate.filter(|p| p.height <= height) {
-            best = Some(p);
-            lo = mid + 1;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    Ok(best)
+    Ok(fit_size(cap, font, |size| {
+        Ok(wrap(value, width, size, font, manual, part)?.filter(|p| p.height <= height))
+    })?
+    .map(|(_, plan)| plan))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn centered_part_prefers_native_pixels_and_can_fit_a_narrower_area() {
+        let part = "RP2354A";
+        let roomy = fit(part, 300, 100, 29, None, &[], true).unwrap().unwrap();
+        assert_eq!((roomy.size, roomy.lines.as_slice()), (24, &[part][..]));
+
+        let system = fit(part, 300, 100, 29, Some("sans-serif"), &[], true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(system.size, 29);
+
+        let narrow = measure_text(part, 10, None).unwrap().0;
+        let compact = fit(part, narrow, 100, 29, None, &[], true)
+            .unwrap()
+            .unwrap();
+        assert!(compact.size < 12);
+        assert_eq!(compact.lines, [part]);
+        assert!(measure_text(part, compact.size, None).unwrap().0 <= narrow);
+    }
+
     #[test]
     fn word_wrap_retains_words_units_and_punctuation() {
         let opts = boundaries("I'll use 10 kΩ，好的。", &[], false);
@@ -225,26 +275,4 @@ mod tests {
             .is_none());
         assert_eq!(boundaries("CW32L012C8U6", &[4, 8], true), [4, 8, 12]);
     }
-}
-
-pub(crate) fn is_part_key(name: &str) -> bool {
-    matches!(
-        name.trim().to_ascii_lowercase().as_str(),
-        "型号"
-            | "料号"
-            | "零件号"
-            | "part"
-            | "part number"
-            | "part_number"
-            | "partnumber"
-            | "mpn"
-            | "pn"
-            | "model"
-    )
-}
-pub(crate) fn is_part_value(value: &str) -> bool {
-    !value.is_empty()
-        && !value.chars().any(char::is_whitespace)
-        && value.chars().any(|c| c.is_ascii_alphabetic())
-        && value.chars().any(|c| c.is_ascii_digit())
 }

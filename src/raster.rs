@@ -6,16 +6,47 @@ use resvg::{
 };
 use std::sync::{Arc, OnceLock};
 
-pub const LABEL_FONT: &str = "Noto Sans Mono CJK SC";
+pub const LABEL_FONT: &str = "Cubic 11";
+pub(crate) const CUBIC_NATIVE_SIZE: u32 = 12;
+pub(crate) const CUBIC_BYTES: &[u8] = include_bytes!("../assets/fonts/Cubic_11.ttf");
+
+pub(crate) fn is_cubic_family(name: &str) -> bool {
+    name.eq_ignore_ascii_case(LABEL_FONT)
+        || matches!(name, "俐方體11號" | "俐方體11号" | "俐方体11号")
+}
+
+pub(crate) fn uses_cubic(family: Option<&str>) -> bool {
+    resolved_family(family) == LABEL_FONT
+}
+
+pub(crate) fn resolved_family(family: Option<&str>) -> &str {
+    let Some(name) = family else {
+        return LABEL_FONT;
+    };
+    if is_cubic_family(name) {
+        return LABEL_FONT;
+    }
+    if matches!(
+        name,
+        "sans-serif" | "serif" | "monospace" | "cursive" | "fantasy"
+    ) {
+        return name;
+    }
+    match fonts().query(&fontdb::Query {
+        families: &[fontdb::Family::Name(name)],
+        ..Default::default()
+    }) {
+        Some(_) => name,
+        None => LABEL_FONT,
+    }
+}
 
 pub(crate) fn fonts() -> Arc<fontdb::Database> {
     static FONTS: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
     FONTS
         .get_or_init(|| {
             let mut db = fontdb::Database::new();
-            db.load_font_data(
-                include_bytes!("../assets/fonts/NotoSansMonoCJKsc-Regular.otf").to_vec(),
-            );
+            db.load_font_source(fontdb::Source::Binary(Arc::new(CUBIC_BYTES)));
             db.load_system_fonts();
             // Prefer fonts with Chinese glyphs. USVG can resolve additional faces
             // from the same system font database when a glyph is missing.
@@ -81,9 +112,6 @@ pub(crate) fn ink_mask(svg: &str) -> Result<Vec<bool>, String> {
         .collect())
 }
 
-// The N1 needs a one-dot feed correction measured on this model.
-pub(crate) const N1_FEED_SHIFT: u32 = 1;
-
 #[derive(Clone)]
 pub struct RangeLabel {
     pub page: Vec<u8>,
@@ -101,9 +129,6 @@ pub fn range_label(
     use std::borrow::Cow;
     let (along, across) = media.canvas_size();
     let svg: Cow<'_, str> = match model {
-        Model::N1 if media.is_known_n1() && (along, across) == (200, 96) => {
-            include_str!("../assets/n1-feed-range.svg").into()
-        }
         Model::P2
             if media.supports_p2()
                 && (media.width_mm, media.length_mm, along, across) == (40, 30, 240, 320) =>
@@ -113,7 +138,6 @@ pub fn range_label(
                 .into()
         }
         Model::P0 => return Err("P0 暂无边界标定图。".into()),
-        Model::N1 => return Err("标定标签需要 N1 的 12 × 25 mm 耗材。".into()),
         Model::P2 => return Err("标定标签需要 P2 的 40 × 30 mm 耗材。".into()),
     };
     let width_bytes = across as usize / 8;
@@ -138,19 +162,6 @@ pub fn range_label(
     }
     let preview = grayscale_png(across, along, png::BitDepth::One, &pixels)?;
     Ok(RangeLabel { page, preview })
-}
-
-pub fn packed_n1(svg: &str, media: &Media) -> Result<Vec<u8>, String> {
-    if !media.is_known_n1() {
-        return Err("N1 不支持此标签规格。".into());
-    }
-    pack_rotated(
-        svg,
-        media,
-        96,
-        N1_FEED_SHIFT as usize,
-        media.effective_cut(),
-    )
 }
 
 pub fn packed_p2(svg: &str, media: &Media) -> Result<Vec<u8>, String> {
@@ -320,16 +331,7 @@ pub(crate) fn grayscale_png(
 mod tests {
     use super::*;
     #[test]
-    fn rotate_shift_and_pack_coordinates() {
-        let svg = r#"<svg xmlns='http://www.w3.org/2000/svg' width='200' height='96'><rect width='200' height='96' fill='white'/><rect x='1' y='95' width='1' height='1'/><rect x='9' y='0' width='1' height='1'/><rect x='0' y='92' width='1' height='1'/></svg>"#;
-        let out = packed_n1(svg, &Media::default()).unwrap();
-        assert_eq!(out.len(), 2400);
-        assert_eq!(out[0], 0x80);
-        assert_eq!(out[8 * 12 + 11], 1);
-        assert_eq!(out.into_iter().map(u8::count_ones).sum::<u32>(), 2);
-    }
-    #[test]
-    fn p2_packs_full_width_and_both_feed_edges_without_n1_shift() {
+    fn p2_packs_full_width_and_both_feed_edges() {
         let svg = r#"<svg xmlns='http://www.w3.org/2000/svg' width='400' height='384'>
             <rect x='0' y='383' width='1' height='1'/>
             <rect x='1' y='375' width='1' height='1'/>
@@ -341,7 +343,6 @@ mod tests {
         assert_eq!(page[48 + 1], 0x80);
         assert_eq!(page[399 * 48 + 47], 0x01);
         assert_eq!(page.into_iter().map(u8::count_ones).sum::<u32>(), 3);
-        assert!(packed_n1(svg, &Media::default()).is_err());
         assert!(packed_p2(
             "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='96'/>",
             &Media::p2()
@@ -399,10 +400,7 @@ mod tests {
     #[test]
     fn calibration_feed_rows_and_head_bits_match_the_upright_preview() {
         use crate::stock::Model;
-        for (model, media) in [
-            (Model::N1, Media::default()),
-            (Model::P2, Media::p2_40x30()),
-        ] {
+        for (model, media) in [(Model::P2, Media::p2_40x30())] {
             let card = range_label(model, &media, true).unwrap();
             let (h, w) = media.canvas_size();
             let stride = model.head_dots().unwrap() as usize / 8;
@@ -425,7 +423,6 @@ mod tests {
                 card.page[y * stride + margin + x / 8] & (0x80 >> (x % 8)) != 0
             };
             let (y_ruler_x, x_ruler_y, x_step_height, y_depth, x_depth) = match model {
-                Model::N1 => (39, 103, 2, 72, 48),
                 Model::P0 => unreachable!(),
                 Model::P2 => (148, 104, 3, 80, 80),
             };
@@ -449,21 +446,7 @@ mod tests {
             range_label(Model::P2, &media, true).unwrap().page,
             range_label(Model::P2, &media, false).unwrap().page
         );
-        assert!(range_label(Model::N1, &media, true).is_err());
         assert!(range_label(Model::P2, &Media::p2(), false).is_err());
-    }
-
-    #[test]
-    fn n1_preview_includes_feed_correction_and_last_blank_column() {
-        let media = Media::default();
-        let svg = r#"<svg xmlns='http://www.w3.org/2000/svg' width='200' height='96'>
-            <rect x='0' y='17' width='1' height='1'/>
-            <rect x='1' y='95' width='1' height='1'/>
-            <rect x='199' y='0' width='1' height='1'/>
-        </svg>"#;
-        let packed = packed_n1(svg, &Media::default()).unwrap();
-        let url = preview_png(&packed, &media, 96).unwrap();
-        assert_eq!(preview_dots(&url, (200, 96)), [(198, 0), (0, 95)]);
     }
 
     #[test]
@@ -492,55 +475,24 @@ mod tests {
         media.printable_length_dots = 15;
         media.printable_width_dots = 11;
         let svg = r#"<svg xmlns='http://www.w3.org/2000/svg' width='15' height='11'><rect x='0' y='0' width='1' height='1'/><rect x='14' y='10' width='1' height='1'/></svg>"#;
-        for model in [Model::N1, Model::P2] {
+        for model in [Model::P0, Model::P2] {
             assert!(!model.supports(&media));
             assert!(model.rasterize(svg, &media).is_err());
-            assert_eq!(model.preview_feed_shift(&media), 0);
             assert_eq!(
                 preview_dots(&model.preview_png(svg, &media).unwrap(), (15, 11)),
                 [(0, 0), (14, 10)]
             );
         }
-        assert_eq!(Model::N1.preview_feed_shift(&Media::default()), 1);
-        assert_eq!(Model::P2.preview_feed_shift(&Media::default()), 0);
     }
 
     #[test]
     fn different_media_and_invalid_xml_block_raster() {
-        assert!(packed_n1("<svg>", &Media::default()).is_err());
-        assert!(packed_n1(
+        assert!(packed_p2("<svg>", &Media::default()).is_err());
+        assert!(packed_p2(
             "<svg xmlns='http://www.w3.org/2000/svg' width='399' height='96'/>",
             &Media::default()
         )
         .is_err());
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn silver_feed_preserves_ink_without_preset_margins() {
-    use crate::core::builtin_media;
-    let (_, media, _) = builtin_media()
-        .iter()
-        .find(|(_, _, ids)| ids.contains(&"05262201"))
-        .unwrap();
-    assert_eq!(media.cut.combined, Some(false));
-    assert_eq!(media.cut.rounded, Some(true));
-    let solid="<svg xmlns='http://www.w3.org/2000/svg' width='200' height='96'><rect width='200' height='96'/></svg>";
-    let ink = packed_n1(solid, media).unwrap();
-    assert_eq!(ink.len(), 200 * 12);
-    for (y, row) in ink.chunks_exact(12).enumerate() {
-        assert!(row.iter().all(|&b| b == if y < 199 { 255 } else { 0 }));
-    }
-    let url = preview_png(&ink, media, 96).unwrap();
-    let png = STANDARD.decode(url.split_once(',').unwrap().1).unwrap();
-    let mut reader = png::Decoder::new(png.as_slice()).read_info().unwrap();
-    let mut bytes = vec![0; reader.output_buffer_size()];
-    let frame = reader.next_frame(&mut bytes).unwrap();
-    assert_eq!(frame.bit_depth, png::BitDepth::One);
-    for row in bytes.chunks_exact(25) {
-        assert_eq!(&row[..24], &[0; 24]);
-        assert_eq!(row[24], 1); // Blank final dot after the N1 feed correction.
     }
 }
 

@@ -30,6 +30,25 @@ fn save<T: Serialize + ?Sized>(file: &str, value: &T) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(value).map_err(|_| "无法编码本机数据。")?;
     atomic_write(&target, &bytes)
 }
+#[cfg(feature = "desktop")]
+fn view_file(model: crate::stock::Model, stock: uuid::Uuid) -> String {
+    format!("views/{}/{stock}.json", model.name())
+}
+
+#[cfg(feature = "desktop")]
+pub fn saved_view(model: crate::stock::Model, stock: uuid::Uuid) -> Result<Option<u8>, String> {
+    let turns: Option<u8> = load(&view_file(model, stock))?;
+    if turns.is_some_and(|v| v >= 4) {
+        return Err("保存的标签方向无效。".into());
+    }
+    Ok(turns)
+}
+
+#[cfg(feature = "desktop")]
+pub fn save_view(model: crate::stock::Model, stock: uuid::Uuid, turns: u8) -> Result<(), String> {
+    save(&view_file(model, stock), &turns)
+}
+
 pub fn available_name(base: &str, templates: &[Template]) -> String {
     let exists = |name: &str| templates.iter().any(|template| template.name == name);
     if !exists(base) {
@@ -128,7 +147,7 @@ pub fn save_templates(value: &[Template]) -> Result<(), String> {
 // The public exchange format is deliberately independent of the local library
 // files. In particular, version 1 must include media; it cannot silently apply
 // the local library's legacy default for a missing media object.
-const TEMPLATE_FORMAT: &str = "n1-label-studio-template";
+const TEMPLATE_FORMAT: &str = "label-printer-template";
 const TEMPLATE_VERSION: u32 = 2;
 const MAX_PORTABLE_BYTES: u64 = 24 * 1024 * 1024;
 
@@ -188,6 +207,9 @@ fn ensure_template_ids(template: &mut Template) {
 }
 
 fn validate_portable(template: &Template) -> Result<(), String> {
+    if crate::retired::removed_stock(&template.media.id.to_string(), &template.media.name) {
+        return Err("该模板所属机型已移除。".into());
+    }
     for (name, label) in [
         (&template.name, "模板名称"),
         (&template.media.name, "规格名称"),
@@ -246,15 +268,15 @@ pub fn import_template(path: &Path) -> Result<Template, String> {
         version: u32,
     }
     let header: Header = serde_json::from_slice(&data).map_err(|_| "无效的模板文件。")?;
-    if header.format != TEMPLATE_FORMAT {
-        return Err("文件不是 N1 标签模板。".into());
+    if header.format != TEMPLATE_FORMAT && header.format != "n1-label-studio-template" {
+        return Err("文件不是标签模板。".into());
     }
     if !(1..=TEMPLATE_VERSION).contains(&header.version) {
         return Err(format!("不支持模板版本 {}。", header.version));
     }
     let parsed: ImportTemplate =
         serde_json::from_slice(&data).map_err(|_| "模板内容不完整或无效。")?;
-    debug_assert_eq!(parsed.format, TEMPLATE_FORMAT);
+    debug_assert_eq!(parsed.format, header.format);
     debug_assert_eq!(parsed.version, header.version);
     let mut template = Template {
         area: parsed.template.area,
@@ -355,16 +377,8 @@ mod tests {
             let t = &preset.template;
 
             let svg = crate::core::render_svg(t, &preset.values, "0001").unwrap();
-            let shift = if t.media.is_known_n1() {
-                assert_eq!(
-                    crate::raster::packed_n1(&svg, &t.media).unwrap().len(),
-                    200 * 12
-                );
-                crate::raster::N1_FEED_SHIFT
-            } else {
-                crate::raster::stock_preview_png(&svg, &t.media).unwrap();
-                0
-            };
+            crate::raster::stock_preview_png(&svg, &t.media).unwrap();
+            let shift = 0;
             let mut previous_bottom = 0;
             for (i, f) in t.elements.iter().enumerate() {
                 let (bounds, art) = crate::core::editor_art(f, &preset.values, "0001", i).unwrap();
@@ -382,7 +396,7 @@ mod tests {
     #[test]
     fn portable_roundtrip_preserves_media_and_unresolved_variables() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("模板.n1.json");
+        let file = dir.path().join("模板.json");
         let mut t = Template::example();
         t.media.name = "自定义标签".into();
         t.media.length_mm = 60;
@@ -421,7 +435,7 @@ mod tests {
     #[test]
     fn rejects_malformed_unknown_missing_media_and_oversize() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("bad.n1.json");
+        let file = dir.path().join("bad.json");
         fs::write(&file, "{ broken").unwrap();
         assert!(import_template(&file).is_err());
 
@@ -464,7 +478,7 @@ mod tests {
     #[test]
     fn invalid_geometry_never_replaces_existing_export() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("existing.n1.json");
+        let file = dir.path().join("existing.json");
         let good = Template::example();
         export_template(&file, &good).unwrap();
         let mut bad = good.clone();

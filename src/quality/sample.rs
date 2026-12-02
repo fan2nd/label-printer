@@ -4,7 +4,6 @@ use crate::{
     raster, symbol,
 };
 use std::fmt::Write;
-pub const BAR_WIDTH: usize = 24;
 #[derive(PartialEq)]
 struct Tile {
     w: usize,
@@ -38,14 +37,8 @@ impl Layout {
             omitted: vec![],
         };
         let mut heights: Vec<Vec<usize>> = vec![];
-        let font = profile
-            .font
-            .replace('&', "&amp;")
-            .replace('\'', "&apos;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;");
         for i in 0..ITEMS.len() {
-            let tile = tile(i, m.dpi, &font, height)?;
+            let tile = tile(i, m.dpi, &profile.font, height)?;
             if tile.w > width || tile.h > height {
                 layout.omitted.push(i);
                 continue;
@@ -114,12 +107,17 @@ fn tile(i: usize, dpi: u32, font: &str, height: usize) -> Result<Tile, String> {
     }
     if i < 9 {
         let size = if i < 7 { 12 } else { 18 };
-        let weight = if i % 2 == 0 { "bold" } else { "normal" };
-        let s=format!("<text x='1' y='{size}' font-family='{font}, sans-serif' font-size='{size}' font-weight='{weight}'>阻值 A08Ω</text>");
+        let text = "阻值 A08Ω";
+        let raster = if i % 2 == 0 {
+            crate::thermal_font::bold_sample(text, size, font)?
+        } else {
+            crate::thermal_font::shape(text, size, Some(font))?
+        };
+        let image = crate::picture::monochrome_image(raster.width, raster.height, &raster.ink)?;
         return Ok(Tile {
-            w: 94,
-            h: size + 5,
-            svg: s,
+            w: (raster.width as usize + 2).max(94),
+            h: (raster.height as usize + 2).max(size as usize + 5),
+            svg: format!("<g transform='translate(1 1)'>{image}</g>"),
         });
     }
     let kind = if i == 9 { Kind::Qr } else { Kind::Barcode };
@@ -128,7 +126,6 @@ fn tile(i: usize, dpi: u32, font: &str, height: usize) -> Result<Tile, String> {
     let field = Field {
         detail_fields: Vec::new(),
         breaks: Default::default(),
-        adaptive: false,
         id: Uuid::nil(),
         kind,
         text: String::new(),
@@ -152,4 +149,60 @@ fn tile(i: usize, dpi: u32, font: &str, height: usize) -> Result<Tile, String> {
         h: field.h as usize + field.y as usize * 2,
         svg,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn changing_the_calibration_font_changes_the_preview_and_print_head_bytes() {
+        let media = crate::core::Media::for_model(crate::stock::Model::P2);
+        let mut profile = Profile::new(
+            "P2".into(),
+            media,
+            "测试纸".into(),
+            raster::LABEL_FONT.into(),
+        )
+        .unwrap();
+        let standard = Layout::build(&profile)
+            .unwrap()
+            .render(&profile, 1, 0)
+            .unwrap();
+        profile.font = "Menlo".into();
+        assert_eq!(raster::resolved_family(Some(&profile.font)), "Menlo");
+        let selected = Layout::build(&profile)
+            .unwrap()
+            .render(&profile, 1, 0)
+            .unwrap();
+        assert_ne!(selected.page, standard.page);
+        assert_ne!(selected.preview, standard.preview);
+    }
+
+    #[test]
+    fn cubic_density_cards_compare_normal_ink_to_one_dot_heavier_strokes() {
+        for regular in [5, 7] {
+            let sample = |i| {
+                let tile = tile(i, 203, raster::LABEL_FONT, 200).unwrap();
+                let svg = format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='{}' height='{}'>{}</svg>",
+                    tile.w, tile.h, tile.svg
+                );
+                (tile.w, tile.h, raster::ink_mask(&svg).unwrap())
+            };
+            let (w, h, normal) = sample(regular);
+            let (bw, bh, bold) = sample(regular + 1);
+            assert_eq!(h, bh);
+            assert!(normal.iter().any(|&dot| dot));
+            for y in 0..h {
+                let row = &normal[y * w..(y + 1) * w];
+                for x in 0..bw {
+                    let expected =
+                        row.get(x) == Some(&true) || (x > 0 && row.get(x - 1) == Some(&true));
+                    assert_eq!(bold[y * bw + x], expected);
+                }
+            }
+        }
+    }
 }

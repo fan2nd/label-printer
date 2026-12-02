@@ -38,8 +38,6 @@ pub struct Field {
     /// Optional second-line variables for a centered, auto-sized text block.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub detail_fields: Vec<String>,
-    #[serde(default)]
-    pub adaptive: bool,
     #[serde(default = "uuid::Uuid::new_v4")]
     pub id: uuid::Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -110,7 +108,7 @@ pub fn builtin_media() -> &'static [(Model, Media, &'static [&'static str])] {
 
 impl Default for Media {
     fn default() -> Self {
-        Self::for_model(Model::N1)
+        Self::for_model(Model::P2)
     }
 }
 
@@ -177,16 +175,6 @@ impl Media {
         &self.cut
     }
 
-    pub fn is_known_n1(&self) -> bool {
-        builtin_media().iter().any(|(model, stock, _)| {
-            *model == Model::N1
-                && self.dpi == stock.dpi
-                && stock.width_mm == self.width_mm
-                && stock.length_mm == self.length_mm
-                && stock.canvas_size() == self.canvas_size()
-        })
-    }
-
     pub fn validate(&self) -> Result<(), String> {
         let (along, across) = self.canvas_size();
         if self.width_mm == 0 || self.length_mm == 0 {
@@ -215,23 +203,8 @@ pub struct Template {
     #[serde(default)]
     pub id: uuid::Uuid,
     pub name: String,
-    #[serde(default = "legacy_media")]
     pub media: Media,
     pub elements: Vec<Field>,
-}
-
-// Local templates from before media selection used a fixed 400 × 96 canvas.
-fn legacy_media() -> Media {
-    Media {
-        name: "N1 · 14 × 50 mm".into(),
-        width_mm: 14,
-        length_mm: 50,
-        printable_width_dots: 96,
-        printable_length_dots: 400,
-        id: uuid::Uuid::new_v4(),
-        dpi: DPI,
-        cut: Default::default(),
-    }
 }
 
 impl Default for Template {
@@ -296,7 +269,6 @@ impl Template {
                 Field {
                     detail_fields: Vec::new(),
                     breaks: Default::default(),
-                    adaptive: false,
                     rotation: 0,
                     stroke_dots: 1,
                     filled: false,
@@ -315,7 +287,6 @@ impl Template {
                 Field {
                     detail_fields: Vec::new(),
                     breaks: Default::default(),
-                    adaptive: false,
                     rotation: 0,
                     stroke_dots: 1,
                     filled: false,
@@ -334,7 +305,6 @@ impl Template {
                 Field {
                     detail_fields: Vec::new(),
                     breaks: Default::default(),
-                    adaptive: false,
                     rotation: 0,
                     stroke_dots: 1,
                     filled: false,
@@ -357,32 +327,6 @@ impl Template {
 
 #[cfg(test)]
 impl Template {
-    pub fn n1_example(media: Media) -> Self {
-        let compact = media.is_known_n1() && media.length_mm == 25;
-        let mut template = Self {
-            media,
-            ..Self::example()
-        };
-        if compact {
-            for item in &mut template.elements {
-                item.x = item.x.max(10);
-                match item.kind {
-                    Kind::Qr => {
-                        item.x = 150;
-                        item.module_size = Some(2);
-                    }
-                    Kind::Barcode => {
-                        item.y = 55;
-                        item.h = 34;
-                        item.text = "{seq}".into();
-                    }
-                    _ => {}
-                }
-            }
-        }
-        template
-    }
-
     pub fn p2_example(media: Media) -> Self {
         let compact = media.printable_length_dots < 400 && media.printable_width_dots >= 180;
         let mut draft = Self {
@@ -573,128 +517,31 @@ pub(crate) fn validate_template(template: &Template) -> Result<(), String> {
     Ok(())
 }
 
-struct TextInk {
-    tree: resvg::usvg::Tree,
-    bounds: resvg::usvg::NonZeroRect,
-    size: (u32, u32),
-    escaped: String,
+pub(crate) use crate::thermal_font::{carets as text_carets, measure as measure_text};
+
+/// Final ink bounds and typography for a physical line of label text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PrintedLine {
+    pub text: String,
+    pub size: u32,
+    pub font: Option<String>,
+    pub rect: [i64; 4],
+    pub heading: bool,
 }
 
-impl TextInk {
-    fn shape(content: &str, font_size: u32, font_family: Option<&str>) -> Result<Self, String> {
-        use resvg::usvg::{Node, Options, Tree};
-        if content
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}'))
-        {
-            return Err("文字只支持单行可打印字符。".into());
-        }
-        let family = match font_family {
-            Some(name) => format!(
-                "{}, {}, sans-serif",
-                xml_text(&format!("{name:?}")),
-                crate::raster::LABEL_FONT
-            ),
-            None => format!("{}, sans-serif", crate::raster::LABEL_FONT),
-        };
-        let escaped = xml_text(content);
-        let source = format!("<svg xmlns='http://www.w3.org/2000/svg' width='1' height='1'><text font-family='{family}' font-size='{font_size}' xml:space='preserve'>{escaped}</text></svg>");
-        let options = Options {
-            fontdb: crate::raster::fonts(),
-            ..Default::default()
-        };
-        let tree = Tree::from_str(&source, &options).map_err(|_| "文字排版失败。")?;
-        let Some(Node::Text(text)) = tree.root().children().first() else {
-            return Err("文字没有可显示字形，请检查内容和系统字体。".into());
-        };
-        let bounds = text
-            .flattened()
-            .bounding_box()
-            .to_non_zero_rect()
-            .ok_or("文字没有可显示字形，请检查内容和系统字体。")?;
-        let width = f64::from(bounds.width()).ceil();
-        let height = f64::from(bounds.height()).ceil();
-        if width > f64::from(u32::MAX) || height > f64::from(u32::MAX) {
-            return Err("文字尺寸超出范围。".into());
-        }
-        Ok(Self {
-            tree,
-            bounds,
-            size: (width as u32, height as u32),
-            escaped,
-        })
-    }
+pub(crate) fn part_lines(f: &Field, row: &Row, serial: &str) -> Result<Vec<PrintedLine>, String> {
+    Ok(Artwork::centered_lines(f, row, serial, 0)?
+        .into_iter()
+        .map(|l| l.info)
+        .collect())
 }
 
-/// Fractional positions between characters in the rasterizer's actual shaped line.
-pub(crate) fn text_carets(line: &str, size: u32, font: Option<&str>) -> Result<Vec<f64>, String> {
-    let ink = TextInk::shape(line, size, font)?;
-    let Some(resvg::usvg::Node::Text(text)) = ink.tree.root().children().first() else {
-        return Err("无法定位字形".into());
-    };
-    let count = line.chars().count();
-    let mut stops = vec![0.; count + 1];
-    let mut offset = 0;
-    let mut anchors = vec![(0usize, 0.0)];
-    for glyph in text
-        .layouted()
-        .iter()
-        .flat_map(|span| &span.positioned_glyphs)
-    {
-        if glyph.text.is_empty() {
-            continue;
-        }
-        if offset > 0 && offset < count {
-            let t = f64::from((glyph.transform().tx - ink.bounds.x()) / ink.bounds.width())
-                .clamp(0., 1.);
-            anchors.push((offset, t));
-        }
-        offset += glyph.text.chars().count();
-    }
-    anchors.push((count, 1.));
-    for pair in anchors.windows(2) {
-        let ((i, x), (j, y)) = (pair[0], pair[1]);
-        for k in i..j {
-            stops[k] = x + (y - x) * (k - i) as f64 / (j - i) as f64;
-        }
-    }
-    stops[count] = 1.;
-    Ok(stops)
-}
-
-pub(crate) fn measure_text(
-    content: &str,
-    size: u32,
-    font: Option<&str>,
-) -> Result<(u32, u32), String> {
-    Ok(TextInk::shape(content, size, font)?.size)
-}
-
-pub(crate) fn part_plan(f: &Field, row: &Row, serial: &str) -> Result<(Vec<String>, u32), String> {
-    let art = Artwork::centered_lines(f, row, serial, 0)?;
-    Ok((art.title, art.size))
-}
-
-struct CenteredLines {
-    title: Vec<String>,
-    size: u32,
-    gap: u32,
-    heading_gap: u32,
-    heading: Option<(Artwork, bool)>,
-    body: Vec<(Artwork, bool)>,
-}
-
-impl CenteredLines {
-    fn top(&self, field: &Field) -> u32 {
-        let main_height = self.body.iter().map(|(line, _)| line.bounds.h).sum::<u32>()
-            + self.gap * self.body.len().saturating_sub(1) as u32;
-        let total = main_height
-            + self
-                .heading
-                .as_ref()
-                .map_or(0, |(line, _)| line.bounds.h + self.heading_gap);
-        field.h.saturating_sub(total) / 2
-    }
+struct CenteredLine {
+    info: PrintedLine,
+    x: u32,
+    y: u32,
+    index: usize,
+    image: String,
 }
 
 /// Transform a line's tight bounds inside a rotated field into paper coordinates.
@@ -713,29 +560,12 @@ fn line_paper_rect(f: &Field, x: u32, y: u32, w: u32, h: u32) -> [i64; 4] {
     ]
 }
 
-pub(crate) fn part_line_rects(f: &Field, row: &Row, seq: &str) -> Result<Vec<[i64; 4]>, String> {
-    let plan = Artwork::centered_lines(f, row, seq, 0)?;
-    let mut y = plan.top(f)
-        + plan
-            .heading
-            .as_ref()
-            .map_or(0, |(h, _)| h.bounds.h + plan.heading_gap);
-    let mut rects = Vec::new();
-    for (line, _) in plan.body {
-        let (w, h) = (line.bounds.w, line.bounds.h);
-        let x = f.w.saturating_sub(w) / 2;
-        rects.push(line_paper_rect(f, x, y, w, h));
-        y += h + plan.gap;
-    }
-    Ok(rects)
-}
-
 #[cfg(test)]
 fn text_dimensions(content: &str, font_size: u32) -> Result<(u32, u32), String> {
-    Ok(TextInk::shape(content, font_size, None)?.size)
+    measure_text(content, font_size, None)
 }
 
-fn xml_text(s: &str) -> String {
+pub(crate) fn xml_text(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
         match c {
@@ -758,6 +588,9 @@ struct Artwork {
 impl Artwork {
     fn new(field: &Field, row: &Row, serial: &str, index: usize) -> Result<Self, String> {
         let mut art = Self::unrotated(field, row, serial, index)?;
+        if art.image.is_empty() {
+            return Ok(art);
+        }
         let transform = match field.rotation {
             0 => return Ok(art),
             90 => format!("translate({} 0) rotate(90)", art.bounds.h),
@@ -777,22 +610,17 @@ impl Artwork {
         height: u32,
         cap: u32,
         index: usize,
-    ) -> Result<(Self, bool), String> {
-        let mut lo = 1;
-        let mut hi = cap;
-        while lo < hi {
-            let mid = lo + (hi - lo).div_ceil(2);
-            let (w, h) = TextInk::shape(value, mid, field.font_family.as_deref())?.size;
-            if w <= width && h <= height {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
+    ) -> Result<Self, String> {
+        let font = field.font_family.as_deref();
+        let size = crate::text_layout::fit_size(cap, font, |size| {
+            let (w, h) = measure_text(value, size, font)?;
+            Ok((w <= width && h <= height).then_some(()))
+        })?
+        .map_or(1, |(size, ())| size);
         let mut line = field.clone();
         line.detail_fields.clear();
         line.text = "{line}".into();
-        line.font_size = Some(lo);
+        line.font_size = Some(size);
         let row = Row::from([("line".into(), value.into())]);
         let mut art = Self::unrotated(&line, &row, "", index)?;
         // Even a line longer than the paper at one dot must stay inside its region.
@@ -806,7 +634,8 @@ impl Artwork {
                 art.bounds.w, art.bounds.h, art.image
             );
         }
-        Ok((art, lo < 12))
+        art.bounds.text = value.to_owned();
+        Ok(art)
     }
 
     fn centered_lines(
@@ -814,7 +643,7 @@ impl Artwork {
         row: &Row,
         serial: &str,
         index: usize,
-    ) -> Result<CenteredLines, String> {
+    ) -> Result<Vec<CenteredLine>, String> {
         let title = materialize(&field.text, row, serial)?;
         if title.trim().is_empty() {
             return Err("请填写主文字。".into());
@@ -843,7 +672,7 @@ impl Artwork {
         };
         let heading_gap = heading.as_ref().map_or(0, |_| (height / 12).max(1));
         let available = height
-            .saturating_sub(heading.as_ref().map_or(0, |h| h.0.bounds.h) + heading_gap)
+            .saturating_sub(heading.as_ref().map_or(0, |h| h.bounds.h) + heading_gap)
             .max(1);
         let marks = crate::breaks::allowed(&field.breaks, &title);
         let plan = crate::text_layout::fit(
@@ -855,70 +684,88 @@ impl Artwork {
             &marks,
             true,
         )?;
-        if let Some(plan) = plan {
+        let (body, gap) = if let Some(plan) = plan {
             let body = plan
                 .lines
                 .iter()
                 .map(|line| Self::fitted_line(field, line, width, available, plan.size, index))
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(CenteredLines {
-                title: plan.lines.into_iter().map(str::to_owned).collect(),
-                size: plan.size,
-                gap: plan.gap,
-                heading_gap,
-                heading,
-                body,
-            })
+            (body, plan.gap)
         } else {
             // Preserve the manual-print behavior for a single very long unbreakable model.
             let flattened = title.replace('\n', " ");
-            let body = vec![Self::fitted_line(
-                field, &flattened, width, available, 1, index,
-            )?];
-            Ok(CenteredLines {
-                title: vec![flattened],
-                size: 1,
-                gap: 0,
-                heading_gap,
-                heading,
-                body,
+            (
+                vec![Self::fitted_line(
+                    field, &flattened, width, available, 1, index,
+                )?],
+                0,
+            )
+        };
+        let n = body.len();
+        let total = body.iter().map(|line| line.bounds.h).sum::<u32>()
+            + gap * n.saturating_sub(1) as u32
+            + heading
+                .as_ref()
+                .map_or(0, |line| line.bounds.h + heading_gap);
+        let mut y = field.h.saturating_sub(total) / 2;
+        let ordered = heading
+            .into_iter()
+            .map(|line| (line, n, true, heading_gap))
+            .chain(
+                body.into_iter()
+                    .enumerate()
+                    .map(|(i, line)| (line, i, false, gap)),
+            );
+        Ok(ordered
+            .map(|(line, index, heading, gap)| {
+                let bounds = line.bounds;
+                let x = field.w.saturating_sub(bounds.w) / 2;
+                let rect = line_paper_rect(field, x, y, bounds.w, bounds.h);
+                let info = PrintedLine {
+                    size: bounds.text_size(),
+                    text: bounds.text,
+                    font: bounds.font_family,
+                    rect,
+                    heading,
+                };
+                let placed = CenteredLine {
+                    info,
+                    index,
+                    x,
+                    y,
+                    image: line.image,
+                };
+                y += bounds.h + gap;
+                placed
             })
-        }
+            .collect())
     }
     fn centered_text(field: &Field, row: &Row, serial: &str, index: usize) -> Result<Self, String> {
-        let plan = Self::centered_lines(field, row, serial, index)?;
+        let lines = Self::centered_lines(field, row, serial, index)?;
         let title = materialize(&field.text, row, serial)?;
-        let mut y = plan.top(field);
         let mut image = format!(
             "<svg xmlns='http://www.w3.org/2000/svg' width='{}' height='{}'><title>{}</title>",
             field.w,
             field.h,
             xml_text(&title)
         );
-        let mut append = |line: Artwork, small: bool, i: usize, gap: u32| {
-            let x = field.w.saturating_sub(line.bounds.w) / 2;
-            let [px, py, w, h] = line_paper_rect(field, x, y, line.bounds.w, line.bounds.h);
-            let size = line.bounds.text_size();
-            let family = xml_text(
-                line.bounds
-                    .font_family
-                    .as_deref()
-                    .unwrap_or(crate::raster::LABEL_FONT),
-            );
+        for CenteredLine {
+            info,
+            x,
+            y,
+            index,
+            image: ink,
+        } in lines
+        {
+            let [px, py, w, h] = info.rect;
+            let size = info.size;
+            let small = size < 12;
+            let family = xml_text(crate::raster::resolved_family(info.font.as_deref()));
             let turn = field.rotation;
             write!(
                 image,
-                "<g data-small-line='{i}-{small}' data-quality='text' data-region='{px} {py} {w} {h}' data-turn='{turn}' data-font='{size}:{family}' transform='translate({x} {y})'>{}</g>",
-                line.image
-            )
-            .unwrap();
-            y += line.bounds.h + gap;
-        };
-        if let Some((line, small)) = plan.heading {
-            append(line, small, plan.body.len(), plan.heading_gap);
-        }
-        for (i, (line, small)) in plan.body.into_iter().enumerate() {
-            append(line, small, i, plan.gap);
+                "<g data-small-line='{index}-{small}' data-quality='text' data-region='{px} {py} {w} {h}' data-turn='{turn}' data-font='{size}:{family}' transform='translate({x} {y})'>{ink}</g>"
+            ).unwrap();
         }
         image.push_str("</svg>");
         Ok(Self {
@@ -965,26 +812,27 @@ impl Artwork {
         }
         let content = materialize(&field.text, row, serial)?;
         if content.trim().is_empty() {
-            return Err("内容为空。".into());
+            return Ok(Self {
+                bounds: field.clone(),
+                image: String::new(),
+            });
         }
         let mut image = String::new();
         let bounds = match field.kind {
             Kind::Image | Kind::Line | Kind::Rectangle | Kind::Ellipse => unreachable!(),
             Kind::Text => {
-                let ink =
-                    TextInk::shape(&content, field.text_size(), field.font_family.as_deref())?;
+                let ink = crate::thermal_font::shape(
+                    &content,
+                    field.text_size(),
+                    field.font_family.as_deref(),
+                )?;
+                let (w, h) = (ink.width, ink.height);
                 let mut bounds = field.clone();
-                (bounds.w, bounds.h) = ink.size;
+                (bounds.w, bounds.h) = (w, h);
                 bounds.font_size = Some(field.text_size());
-                let outlined = ink.tree.to_string(&resvg::usvg::WriteOptions {
-                    id_prefix: Some(format!("glyph{index}-")),
-                    indent: resvg::usvg::Indent::None,
-                    ..Default::default()
-                });
-                // Keep the shaped glyph paths so WebView, SVG and printer use identical ink.
-                let (_, body) = outlined.split_once('>').ok_or("无法生成文字轮廓。")?;
-                write!(image, "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='{w}' height='{h}' viewBox='{left} {top} {w} {h}'><title>{title}</title>{body}",
-                    w=bounds.w,h=bounds.h,left=ink.bounds.x(),top=ink.bounds.y(),title=ink.escaped).unwrap();
+                let bitmap = crate::picture::monochrome_image(w, h, &ink.ink)?;
+                let title = xml_text(&content);
+                write!(image, "<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}'><title>{title}</title>{bitmap}</svg>").unwrap();
                 bounds
             }
             Kind::Qr | Kind::Barcode => {
@@ -1035,7 +883,9 @@ pub fn check_overlap(items: &[(Field, Option<String>)]) -> Result<(), String> {
             if f.w > MAX_MEDIA_LENGTH_DOTS || f.h > MAX_MEDIA_WIDTH_DOTS {
                 return None;
             }
-            svg.as_deref().map(|s| (f, s, idx))
+            svg.as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|s| (f, s, idx))
         })
         .collect();
     let mut masks = vec![None; art.len()];
@@ -1156,7 +1006,7 @@ pub fn draft_svg(media: &Media, items: &[(Field, Option<String>)]) -> String {
 fn sheet_svg<'a>(media: &Media, items: impl Iterator<Item = (&'a Field, &'a str)>) -> String {
     let (width, height) = media.canvas_size();
     let mut svg = format!("<svg xmlns='http://www.w3.org/2000/svg' width='{width}' height='{height}' viewBox='0 0 {width} {height}'><rect width='{width}' height='{height}' fill='white'/>");
-    for (field, artwork) in items {
+    for (field, artwork) in items.filter(|(_, art)| !art.is_empty()) {
         let key = match field.kind {
             Kind::Text if field.detail_fields.is_empty() => "text",
             Kind::Qr => "qr",
@@ -1164,12 +1014,7 @@ fn sheet_svg<'a>(media: &Media, items: impl Iterator<Item = (&'a Field, &'a str)
             _ => "",
         };
         let (w, h) = field.footprint();
-        let font = xml_text(
-            field
-                .font_family
-                .as_deref()
-                .unwrap_or(crate::raster::LABEL_FONT),
-        );
+        let font = xml_text(crate::raster::resolved_family(field.font_family.as_deref()));
         write!(
             svg,
             "<g data-quality='{key}' data-region='{} {} {w} {h}' data-font='{}:{font}' transform='translate({} {})'>{artwork}</g>",
@@ -1211,36 +1056,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_label_font_covers_component_markings_at_print_resolution() {
-        let ink = TextInk::shape("0O1Il 10 kΩ ±1% 防反接 AO3401A", 20, None).unwrap();
-        let Some(resvg::usvg::Node::Text(t)) = ink.tree.root().children().first() else {
-            panic!("missing text")
-        };
-        let glyphs: Vec<_> = t
-            .layouted()
-            .iter()
-            .flat_map(|span| &span.positioned_glyphs)
-            .collect();
-        assert!(glyphs.len() > 20);
-        for g in glyphs {
-            assert_ne!(g.id.0, 0);
-            assert!(
-                ink.tree
-                    .fontdb()
-                    .face(g.font)
-                    .unwrap()
-                    .families
-                    .iter()
-                    .any(|(name, _)| name == crate::raster::LABEL_FONT),
-                "{}",
-                g.text
-            );
-        }
-        for (a, b) in [("000", "0I0"), ("0000", "0防0")] {
-            assert_eq!(
-                TextInk::shape(a, 20, None).unwrap().size.0,
-                TextInk::shape(b, 20, None).unwrap().size.0
-            );
+    fn thermal_text_editor_and_print_keep_every_native_dot() {
+        let mut template = Template::example();
+        template.elements.truncate(1);
+        let field = &mut template.elements[0];
+        field.text = "稳压 3.3 V · 10 kΩ".into();
+        field.font_size = Some(12);
+        (field.x, field.y) = (4, 4);
+        let ink = crate::thermal_font::shape(&field.text, 12, None).unwrap();
+        let row = Row::new();
+        let (bounds, svg) = editor_art(field, &row, "", 0).unwrap();
+        assert_eq!((bounds.w, bounds.h), (ink.width, ink.height));
+        let editor = crate::raster::ink_mask(&svg).unwrap();
+        let print =
+            crate::raster::packed_p2(&render_svg(&template, &row, "").unwrap(), &template.media)
+                .unwrap();
+        assert!(ink.ink.iter().any(|&b| b != 0));
+        let stride = ink.width.div_ceil(8) as usize;
+        let (along, across) = template.media.canvas_size();
+        for y in 0..across {
+            for x in 0..along {
+                let inside = (4..4 + ink.width).contains(&x) && (4..4 + ink.height).contains(&y);
+                let black = inside
+                    && ink.ink[(y - 4) as usize * stride + (x - 4) as usize / 8]
+                        & (0x80 >> ((x - 4) % 8))
+                        != 0;
+                if inside {
+                    assert_eq!(editor[((y - 4) * ink.width + x - 4) as usize], black);
+                }
+                {
+                    let pin = (384 - across) / 2 + across - 1 - y;
+                    let byte = print[(x * 48 + pin / 8) as usize];
+                    assert_eq!(byte & (0x80 >> (pin % 8)) != 0, black);
+                }
+            }
         }
     }
 
@@ -1304,6 +1153,46 @@ mod tests {
     }
 
     #[test]
+    fn empty_elements_leave_the_print_raster_untouched_and_literal_hints_print() {
+        let mut t = Template::example();
+        t.elements.truncate(1);
+        let mut row = Row::new();
+        row.insert("code".into(), String::new());
+        let raster = |t: &Template, row: &Row| {
+            let svg = render_svg(t, row, "0001").unwrap();
+            crate::raster::packed_p2(&svg, &t.media).unwrap()
+        };
+        let before = raster(&t, &row);
+        for kind in [Kind::Text, Kind::Qr, Kind::Barcode] {
+            let mut f = t.elements[0].clone();
+            f.kind = kind;
+            f.text = "{code}".into();
+            f.rotation = 90;
+            t.elements.push(f);
+        }
+        assert_eq!(raster(&t, &row), before);
+        t.elements.drain(..1);
+        for (kind, value) in [
+            (Kind::Text, "输入文字"),
+            (Kind::Qr, "输入二维码内容"),
+            (Kind::Barcode, "ABC123"),
+        ] {
+            let f = &mut t.elements[0];
+            f.kind = kind;
+            f.x = 0;
+            f.y = 0;
+            f.w = 90;
+            f.h = 48;
+            f.rotation = 0;
+            f.module_size = Some(1);
+            t.elements.truncate(1);
+            row.insert("code".into(), value.into());
+            assert!(raster(&t, &row).iter().any(|&b| b != 0));
+            row.insert("code".into(), String::new());
+            assert!(raster(&t, &row).iter().all(|&b| b == 0));
+        }
+    }
+    #[test]
     fn draft_uses_the_print_art_and_keeps_drawable_parts_of_unfinished_labels() {
         let mut template = Template::example();
         let row = Row::new();
@@ -1329,16 +1218,16 @@ mod tests {
         template.elements[0].x = 399;
         let clipped = draft_svg(&template.media, &items(&template));
         assert!(clipped.contains("translate(399 "));
-        assert!(crate::raster::packed_n1(&clipped, &template.media).is_ok());
+        assert!(crate::raster::packed_p2(&clipped, &template.media).is_ok());
         assert_eq!(render_svg(&template, &row, "0001").unwrap(), clipped);
         template.elements[0].x = -4;
         let partial = render_svg(&template, &row, "0001").unwrap();
-        assert!(crate::raster::packed_n1(&partial, &template.media)
+        assert!(crate::raster::packed_p2(&partial, &template.media)
             .unwrap()
             .iter()
             .any(|&b| b != 0));
         let blank = draft_svg(&template.media, &[]);
-        assert!(crate::raster::packed_n1(&blank, &template.media)
+        assert!(crate::raster::packed_p2(&blank, &template.media)
             .unwrap()
             .iter()
             .all(|&byte| byte == 0));
@@ -1411,7 +1300,6 @@ mod tests {
             elements: vec![Field {
                 detail_fields: Vec::new(),
                 breaks: Default::default(),
-                adaptive: false,
                 rotation: 0,
                 stroke_dots: 1,
                 filled: false,
@@ -1556,7 +1444,6 @@ mod tests {
         template.elements[0].kind = Kind::Qr;
         template.elements[0].h = 160;
         assert!(template.media.supports_p2());
-        assert!(!template.media.is_known_n1());
         let pages = preflight(&template, &[], 1, Sequence::default()).unwrap();
         assert!(pages[0].contains("viewBox='0 0 400 384'"));
         assert!(render_editor_item(&template.elements[0], &Row::new(), "0001").is_ok());
@@ -1566,16 +1453,6 @@ mod tests {
         assert!(template.media.supports_p2());
         template.media.width_mm = 58;
         assert!(!template.media.supports_p2());
-    }
-
-    #[test]
-    fn legacy_template_migrates_to_known_media() {
-        let mut legacy = serde_json::to_value(Template::example()).unwrap();
-        legacy.as_object_mut().unwrap().remove("media");
-        let imported: Template = serde_json::from_value(legacy).unwrap();
-        assert!(!imported.media.is_known_n1());
-        let svg = &preflight(&imported, &[], 1, Sequence::default()).unwrap()[0];
-        assert!(svg.contains("viewBox='0 0 400 96'"));
     }
 
     #[test]
@@ -1591,7 +1468,6 @@ mod tests {
             printable_width_dots: 64,
             printable_length_dots: 192,
         };
-        assert!(!template.media.is_known_n1());
         assert!(preflight(&template, &[], 1, Sequence::default()).is_ok());
         template.elements.truncate(1);
         template.elements[0].w = 180;
@@ -1606,12 +1482,9 @@ mod tests {
 
 #[cfg(test)]
 #[test]
-fn blank_default_and_cleanup_on_silver_stock() {
+fn blank_default_and_cleanup_at_feed_edges() {
     assert!(Template::default().elements.is_empty());
-    let (_, media, _) = builtin_media()
-        .iter()
-        .find(|(_, _, codes)| codes.contains(&"05262201"))
-        .unwrap();
+    let media = &Media::default();
     let mut field = Template::example().elements.remove(0);
     field.x = 0;
     field.y = 10;
@@ -1623,50 +1496,6 @@ fn blank_default_and_cleanup_on_silver_stock() {
     assert!(!outside_media(media, &field, Some(inset), 1));
     field.x = 120;
     assert!(!outside_media(media, &field, Some(solid), 1));
-    field.x = 199;
+    field.x = i64::from(media.printable_length_dots);
     assert!(outside_media(media, &field, Some(solid), 1));
-}
-
-#[cfg(feature = "desktop")]
-pub(crate) struct QualityRegion<'a> {
-    pub key: String,
-    pub rect: [i64; 4],
-    pub font: String,
-    pub artwork: Option<&'a str>,
-    pub turn: u16,
-}
-
-#[cfg(feature = "desktop")]
-pub(crate) fn quality_regions(svg: &str) -> Vec<QualityRegion<'_>> {
-    let Ok(doc) = roxmltree::Document::parse(svg) else {
-        return Vec::new();
-    };
-    doc.descendants()
-        .filter_map(|node| {
-            let key = node.attribute("data-quality")?;
-            if key.is_empty() {
-                return None;
-            }
-            let coords = node
-                .attribute("data-region")?
-                .split_whitespace()
-                .map(str::parse)
-                .collect::<Result<Vec<i64>, _>>()
-                .ok()?;
-            let artwork = node
-                .children()
-                .find(|c| c.has_tag_name("svg"))
-                .map(|c| &svg[c.range()]);
-            Some(QualityRegion {
-                key: key.into(),
-                rect: coords.try_into().ok()?,
-                font: node.attribute("data-font").unwrap_or("").into(),
-                artwork,
-                turn: node
-                    .attribute("data-turn")
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0),
-            })
-        })
-        .collect()
 }

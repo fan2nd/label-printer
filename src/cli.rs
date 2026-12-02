@@ -9,11 +9,10 @@ use std::path::PathBuf;
 
 impl ValueEnum for Model {
     fn value_variants<'a>() -> &'a [Self] {
-        &[Self::N1, Self::P2, Self::P0]
+        &[Self::P2, Self::P0]
     }
     fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
         Some(clap::builder::PossibleValue::new(match self {
-            Self::N1 => "n1",
             Self::P2 => "p2",
             Self::P0 => "p0",
         }))
@@ -35,8 +34,6 @@ enum Command {
     Quality(crate::quality::command::QualityArgs),
     /// 列出内置耗材规格
     Media,
-    /// 列出 N1 USB 串口
-    Ports,
     /// 列出桌面端保存的本机模板
     Templates,
     /// 生成单张标签的点阵 PNG
@@ -53,15 +50,9 @@ enum Command {
         model: Model,
         #[arg(value_enum)]
         transport: Transport,
-        /// N1 USB 串口路径，用 ports 查看
-        #[arg(long)]
-        port: Option<String>,
         /// P2 打印浓度（1～15，默认 1）
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=15))]
         density: Option<u8>,
-        /// 按纸材校准 UUID 自动选档，显式 --density 优先
-        #[arg(long)]
-        profile: Option<uuid::Uuid>,
         #[command(flatten)]
         content: Content,
     },
@@ -74,23 +65,17 @@ pub(crate) enum Transport {
 }
 
 #[derive(Args)]
-#[command(group(clap::ArgGroup::new("source").required(true).args(["text","template","saved"])))]
+#[command(group(clap::ArgGroup::new("source").required(true).args(["template","saved"])))]
 pub(crate) struct Content {
     /// 指定阅读方向上的打印范围，例如 full、left=18 或 x,y,width,height（毫米）
     #[arg(long)]
     area: Option<crate::area::PrintArea>,
-    /// 打印原文
-    #[arg(long, conflicts_with_all = ["set","seq"])]
-    text: Option<String>,
     /// 读取桌面端导出的 JSON 模板
     #[arg(long)]
     template: Option<PathBuf>,
     /// 按名称读取本机模板
     #[arg(long)]
     saved: Option<String>,
-    /// 原文模式的纸宽x走纸长（mm）
-    #[arg(long, requires = "text")]
-    media: Option<String>,
     /// 填写模板变量，可重复使用
     #[arg(long, value_name = "字段=值", value_parser = parse_binding)]
     set: Vec<(String, String)>,
@@ -114,10 +99,8 @@ impl Content {
     ) -> Result<(String, core::Media, crate::area::PrintArea), String> {
         let Self {
             area,
-            text,
             template: template_path,
             saved: saved_name,
-            media,
             set,
             seq,
         } = self;
@@ -127,36 +110,19 @@ impl Content {
                 return Err(format!("字段 {key} 重复。"));
             }
         }
-        let mut template = match (text, template_path, saved_name) {
-            (Some(value), None, None) => {
-                let stock = core::builtin_media()
-                    .iter()
-                    .find(|(m, stock, _)| {
-                        *m == model
-                            && media.as_ref().is_none_or(|s| {
-                                *s == format!("{}x{}", stock.width_mm, stock.length_mm)
-                            })
-                    })
-                    .ok_or("未知纸张规格，请用 media 查看。")?;
-                let region = area.unwrap_or_default();
-                let svg = crate::service::layout::single_text_svg(&value, &stock.1, model, region)?;
-                return Ok((svg, stock.1.clone(), region));
-            }
-            (None, Some(path), None) => storage::import_template(&path)?,
-            (None, None, Some(name)) => {
+        let mut template = match (template_path, saved_name) {
+            (Some(path), None) => storage::import_template(&path)?,
+            (None, Some(name)) => {
                 if let Some(t) = storage::templates()?.into_iter().find(|t| t.name == name) {
                     t
                 } else if let Some(p) = storage::presets().iter().find(|p| p.template.name == name)
                 {
-                    let mut defaults = p.values.clone();
-                    defaults.extend(row);
-                    row = defaults;
                     p.template.clone()
                 } else {
                     return Err(format!("找不到模板 {name}。"));
                 }
             }
-            _ => return Err("请选择 --text、--template 或 --saved 作为唯一内容来源。".into()),
+            _ => return Err("请选择 --template 或 --saved。".into()),
         };
         if let Some(region) = area {
             template.set_print_area(region, model)?;
@@ -173,11 +139,6 @@ pub fn run() -> Result<(), String> {
     match Cli::parse().command {
         Command::Service(args) => args.execute()?,
         Command::Quality(args) => args.run()?,
-        Command::Ports => {
-            for (path, name) in crate::printer::usb::ports()? {
-                println!("{path}\t{name}");
-            }
-        }
         Command::Media => {
             for (model, stock, _) in core::builtin_media() {
                 println!(
@@ -225,33 +186,15 @@ pub fn run() -> Result<(), String> {
         Command::Print {
             model,
             transport,
-            port,
             density,
-            profile,
             content,
         } => {
             let (svg, media, area) = content.render(model)?;
-            if (density.is_some() || profile.is_some()) && model != Model::P2 {
+            if density.is_some() && model != Model::P2 {
                 return Err("--density 仅适用于 P2。".into());
             }
-            match (model, transport, port.is_some()) {
-                (Model::N1, Transport::Usb, true)
-                | (Model::P0 | Model::P2, Transport::Usb, false)
-                | (Model::P0 | Model::N1 | Model::P2, Transport::Ble, false) => (),
-                _ => return Err("机型、连接方式和端口组合不匹配，请查看 --help。".into()),
-            }
             let page = model.rasterize_in_area(&svg, &media, area)?;
-            let level = match (density, profile) {
-                (Some(l), _) => l,
-                (None, Some(id)) => crate::quality::recommend(
-                    &crate::quality::command::get(id)?,
-                    &media,
-                    &page,
-                    &svg,
-                )
-                .map_err(|e| format!("{e} 请用 --density 指定。"))?,
-                _ => crate::p2::DEFAULT_DENSITY,
-            };
+            let level = density.unwrap_or(crate::p2::DEFAULT_DENSITY);
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -262,7 +205,7 @@ pub fn run() -> Result<(), String> {
                     let id=uuid::Uuid::new_v4();
                     let request:service::Request=serde_json::from_value(serde_json::json!({
                         "job_id":id,"model":model,"transport":if matches!(transport,Transport::Usb){"usb"}else{"ble"},
-                        "port":port,"media":media.id,"area":area,"raster":page,"density":level
+                        "media":media.id,"area":area,"raster":page,"density":level
                     })).map_err(|e| e.to_string())?;
                     db::submit(&mut db::open()?,&request)?;
                     println!("已入队 {id}");

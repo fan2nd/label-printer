@@ -1,5 +1,6 @@
 use super::*;
 use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, Outgoing, QoS, Transport};
+use rusqlite::OptionalExtension;
 use std::time::Duration;
 #[derive(Serialize, Deserialize)]
 pub struct Broker {
@@ -122,7 +123,7 @@ async fn session(c: &mut rusqlite::Connection, config: &str) -> Result<()> {
                     let r: Request = serde_json::from_slice(&msg.payload).map_err(err)?;
                     id = r.job_id.to_string();
                     if r.raster.is_some() {
-                        return Err("请选择模板或结构化内容".into());
+                        return Err("MQTT 打印请提供模板".into());
                     }
                     db::submit_from(conn, &r, "MQTT")
                 })();
@@ -177,7 +178,7 @@ mod tests {
         body.extend(packet.to_be_bytes());
         body.extend(
             serde_json::to_vec(
-                &serde_json::json!({"job_id":id,"device":Uuid::nil(),"title":"MOS"}),
+                &serde_json::json!({"job_id":id,"device":Uuid::nil(),"title":"MOS","template":crate::storage::presets()[0].template}),
             )
             .unwrap(),
         );

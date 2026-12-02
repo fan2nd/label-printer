@@ -30,7 +30,7 @@ where
             .iter()
             .filter(|j| matches!(j.phase.as_str(), "queued" | "ready"))
         {
-            let online = db::online_targets(&c, &machines, &j.request, j.machine.as_deref())?;
+            let online = db::online_targets(&machines, &j.request, j.machine.as_deref());
             let mut candidates = online
                 .iter()
                 .copied()
@@ -105,11 +105,7 @@ where
             let Some(m) = candidates.first() else {
                 continue;
             };
-            let key = if let Some(port) = &j.request.port {
-                Some(format!("serial:{port}"))
-            } else {
-                db::preferred_endpoint(&c, &m.id, j.request.transport)?
-            };
+            let key = db::preferred_endpoint(&c, &m.id, j.request.transport)?;
             let Some(key) = key else { continue };
             let Some(device) = devices.lock().unwrap().get(&key).cloned() else {
                 continue;
@@ -119,22 +115,17 @@ where
                     .into_iter()
                     .find(|s| Some(s.id.to_string()) == m.media)
                     .unwrap_or_else(|| Media::for_model(m.model));
-                match layout::prepare(&j.request, &stock, m.model, &m.id) {
-                    Ok(pages) => {
+                match page::render(&j.request, &stock, m.model) {
+                    Ok(p) => {
                         let tx = c.transaction().map_err(err)?;
                         tx.execute("delete from pages where job=?", [&j.id])
                             .map_err(err)?;
-                        let count = pages
-                            .len()
-                            .checked_mul(j.request.copies)
-                            .ok_or("份数溢出")?;
-                        for (i, p) in pages.iter().enumerate() {
-                            tx.execute(
-                                "insert into pages values(?,?,?,?,?)",
-                                params![j.id, i, p.pixels, p.level, p.preview],
-                            )
-                            .map_err(err)?;
-                        }
+                        let count = j.request.copies;
+                        tx.execute(
+                            "insert into pages values(?,0,?,?,?)",
+                            params![j.id, p.pixels, p.level, p.preview],
+                        )
+                        .map_err(err)?;
                         tx.execute(
                             "update jobs set phase='ready',machine=?,total=?,planned_media=?,planned_material=?,reason='' where id=?",
                             params![m.id,count,m.media,m.material,j.id],
@@ -173,10 +164,9 @@ where
             active.insert(id.clone());
             last_used.insert(id.clone(), std::time::Instant::now());
             let job = j.id.clone();
-            let model = m.model;
             let c = open()?;
             tasks.spawn_local(async move {
-                let result = send(c, &job, device, model, &key).await;
+                let result = send(c, &job, device, &key).await;
                 (id, result)
             });
         }
@@ -187,7 +177,6 @@ async fn send(
     c: Connection,
     id: &str,
     device: std::sync::Arc<tokio::sync::Mutex<Device>>,
-    model: Model,
     key: &str,
 ) -> Result<()> {
     let (bytes, level): (Vec<u8>, u8) = c
@@ -198,14 +187,6 @@ async fn send(
         )
         .map_err(err)?;
     let mut printer = device.lock().await;
-    if let Device::N1(n) = &mut *printer {
-        if let Some(code) = n.read_stock_barcode().await {
-            let machine: String = c
-                .query_row("select machine from jobs where id=?", [id], |r| r.get(0))
-                .map_err(err)?;
-            discovery::record_stock(&c, &machine, &code)?;
-        }
-    }
     let changed=c.execute("update jobs set phase='ready',reason='请装回本任务的标签纸' where id=? and phase in ('ready','sending') and not exists(select 1 from machines where machines.id=jobs.machine and media is planned_media and material=planned_material)",[id]).map_err(err)?;
     if changed > 0 {
         return Ok(());
@@ -214,15 +195,7 @@ async fn send(
         print_p0(&c, id, p, &bytes, key).await?;
     } else {
         match printer.print_page(&bytes, level).await {
-            Ok(()) => finish_page(
-                &c,
-                id,
-                if model == Model::N1 {
-                    "设备已确认"
-                } else {
-                    "已发送"
-                },
-            )?,
+            Ok(()) => finish_page(&c, id, "已发送")?,
             Err(e) => {
                 c.execute(
                     "update jobs set phase='uncertain',reason=? where id=?",
@@ -416,7 +389,7 @@ mod tests {
                     db::register(&mut c, "ble:test", false, Model::P0, "test", Some("test"))
                         .unwrap();
                 let r: Request = serde_json::from_value(
-                    serde_json::json!({"job_id":Uuid::new_v4(),"device":machine,"title":"test"}),
+                    serde_json::json!({"job_id":Uuid::new_v4(),"device":machine,"title":"test","raster":[0]}),
                 )
                 .unwrap();
                 db::submit(&mut c, &r).unwrap();
@@ -490,10 +463,17 @@ mod tests {
             "job_id":Uuid::new_v4(),"model":"P2","media":stock.id,"material":"白","title":"REVIEWED","density":5
         })).unwrap();
         let id = r.job_id.to_string();
-        let mut pages = layout::prepare(&r, &stock, Model::P2, "").unwrap();
-        // A per-page choice differs from the request-level value used by a fresh layout.
-        pages[0].level = 7;
-        freeze_review(&mut c, &r, &stock, Model::P2, &pages, false).unwrap();
+        c.execute(
+            "insert into jobs(id,request,original,source) values(?1,?2,?2,'桌面')",
+            params![id, serde_json::to_string(&r).unwrap()],
+        )
+        .unwrap();
+        c.execute(
+            "insert into pages values(?,0,?,7,'')",
+            params![id, vec![0u8; 240 * 48]],
+        )
+        .unwrap();
+        c.execute("update jobs set phase='ready',total=1,planned_media=?,planned_material='白' where id=?",params![stock.id.to_string(),id]).unwrap();
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -559,7 +539,7 @@ mod tests {
             );
         }
         for (material, level, copies) in [("白", 5, 1), ("银", 3, 3)] {
-            let r=serde_json::from_value(serde_json::json!({"job_id":Uuid::new_v4(),"media":stock.id,"material":material,"title":"AO3401A","density":level,"copies":copies})).unwrap();
+            let r=serde_json::from_value(serde_json::json!({"job_id":Uuid::new_v4(),"media":stock.id,"material":material,"title":"AO3401A","raster":vec![0u8;240*48],"density":level,"copies":copies})).unwrap();
             db::submit(&mut c, &r).unwrap();
         }
         let rt = tokio::runtime::Builder::new_current_thread()

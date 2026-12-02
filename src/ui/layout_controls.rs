@@ -1,76 +1,55 @@
 use crate::area::{Edge, PrintArea};
-use crate::core::Media;
+use crate::core::{Media, PrintedLine};
 use crate::stock::Model;
 use dioxus::prelude::*;
 
-fn edge_name(edge: Edge) -> &'static str {
-    match edge {
-        Edge::Left => "左侧",
-        Edge::Right => "右侧",
-        Edge::Top => "上侧",
-        Edge::Bottom => "下侧",
-    }
-}
-
-fn area_name(area: PrintArea) -> String {
+// Millimetres in the stock's upright reading orientation: left, right, top, bottom.
+fn margins(area: PrintArea, [w, h]: [f64; 2]) -> [f64; 4] {
     match area {
-        PrintArea::Full => "范围 · 整张".into(),
-        PrintArea::Edge { edge, mm } => format!("{} {mm} mm", edge_name(edge)),
+        PrintArea::Full => [0.; 4],
+        PrintArea::Edge { edge, mm } => match edge {
+            Edge::Left => [0., (w - mm).max(0.), 0., 0.],
+            Edge::Right => [(w - mm).max(0.), 0., 0., 0.],
+            Edge::Top => [0., 0., 0., (h - mm).max(0.)],
+            Edge::Bottom => [0., 0., (h - mm).max(0.), 0.],
+        },
         PrintArea::Rect {
+            x_mm,
+            y_mm,
             width_mm,
             height_mm,
-            ..
-        } => format!("范围 {width_mm} × {height_mm}"),
+        } => [
+            x_mm.clamp(0., w),
+            (w - x_mm - width_mm).clamp(0., w),
+            y_mm.clamp(0., h),
+            (h - y_mm - height_mm).clamp(0., h),
+        ],
     }
 }
-
-#[derive(Clone, PartialEq)]
-struct AreaForm {
-    mode: String,
-    numbers: [String; 4],
-}
-impl AreaForm {
-    fn from_area(area: PrintArea, full: [f64; 2]) -> Self {
-        let (mode, numbers) = match area {
-            PrintArea::Full => ("整张", [0., 0., full[0], full[1]]),
-            PrintArea::Edge { edge, mm } => (edge_name(edge), [0., 0., mm, full[1]]),
-            PrintArea::Rect {
-                x_mm,
-                y_mm,
-                width_mm,
-                height_mm,
-            } => ("自定义", [x_mm, y_mm, width_mm, height_mm]),
-        };
-        Self {
-            mode: mode.into(),
-            numbers: numbers.map(|n| n.to_string()),
-        }
+fn selection(fields: &[String; 4], [w, h]: [f64; 2]) -> Result<PrintArea, String> {
+    let mut mm = [0.; 4];
+    for (out, field) in mm.iter_mut().zip(fields) {
+        *out = field
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.)
+            .ok_or("留白须为非负毫米数")?;
     }
-    fn value(&self) -> Result<PrintArea, String> {
-        let num = |i: usize| {
-            self.numbers[i]
-                .parse::<f64>()
-                .map_err(|_| "请输入毫米数".to_string())
-        };
-        Ok(match self.mode.as_str() {
-            "整张" => PrintArea::Full,
-            "自定义" => PrintArea::Rect {
-                x_mm: num(0)?,
-                y_mm: num(1)?,
-                width_mm: num(2)?,
-                height_mm: num(3)?,
-            },
-            m => PrintArea::Edge {
-                edge: match m {
-                    "左侧" => Edge::Left,
-                    "右侧" => Edge::Right,
-                    "上侧" => Edge::Top,
-                    _ => Edge::Bottom,
-                },
-                mm: num(2)?,
-            },
-        })
+    if mm == [0.; 4] {
+        return Ok(PrintArea::Full);
     }
+    let [left, right, top, bottom] = mm;
+    let width_mm = w - left - right;
+    let height_mm = h - top - bottom;
+    if width_mm <= 0. || height_mm <= 0. {
+        return Err("留白之和须小于对应的纸张尺寸".into());
+    }
+    Ok(PrintArea::Rect {
+        x_mm: left,
+        y_mm: top,
+        width_mm,
+        height_mm,
+    })
 }
 
 #[component]
@@ -82,60 +61,72 @@ pub fn AreaPicker(
 ) -> Element {
     let mut open = use_signal(|| false);
     let mut original = use_signal(|| area);
-    let mut form = use_signal(|| AreaForm::from_area(area, [1., 1.]));
     let turns = model.reading_turns(media.canvas_size());
     let full = if turns % 2 == 1 {
         [media.width_mm as f64, media.length_mm as f64]
     } else {
         [media.length_mm as f64, media.width_mm as f64]
     };
-    let valid = |f: &AreaForm| -> Result<PrintArea, String> {
-        let a = f.value()?;
-        a.paper_rect(&media, model)?;
-        Ok(a)
-    };
-    let err = valid(&form.read()).err();
-    let apply = move |f: AreaForm| {
-        if let Ok(a) = f.value() {
-            if a.paper_rect(&media, model).is_ok() {
-                on_change.call(a);
-            }
-        }
-        form.set(f);
-    };
-    let mut apply_mode = apply.clone();
-    rsx! {div{class:"layout-picker",
-        button{type:"button","aria-label":"设置打印范围","aria-expanded":open(),onclick:move |_|{
-            if open(){return}
-            original.set(area);form.set(AreaForm::from_area(area,full));open.set(true);
-        },"{area_name(area)}"}
-        if open(){
-            section{class:"layout-popover",role:"group","aria-label":"编辑打印范围",
-                label{"打印范围" select{value:"{form.read().mode}",onchange:move|e|{
-                    let mut f=form(); f.mode=e.value();
-                    if let "左侧"|"右侧"|"上侧"|"下侧"=f.mode.as_str(){
-                        let span=if matches!(f.mode.as_str(),"左侧"|"右侧"){full[0]}else{full[1]};
-                        let mm=f.numbers[2].parse::<f64>().unwrap_or(span).min(span);
-                        f.numbers[2]=mm.to_string();
-                    }
-                    apply_mode(f);
-                },for mode in ["整张","左侧","右侧","上侧","下侧","自定义"]{option{value:mode,"{mode}"}}}}
-                div{class:"range-numbers",
-                    for (i,label) in ["距左","距上","宽","高"].into_iter().enumerate().filter(|(i,_)|form.read().mode=="自定义" || (form.read().mode!="整张" && *i==2)){
-                        {let mut update=apply.clone();let caption=if i==2 && matches!(form.read().mode.as_str(),"上侧"|"下侧"){"高"}else{label};
-                        rsx!{label{"{caption} (mm)" input{type:"number", step:"any",value:"{form.read().numbers[i]}",oninput:move|e|{
-                            let mut f=form();f.numbers[i]=e.value();update(f);
-                        }}}}}
-                    }
-                }
-                if let Some(message)=err.as_ref(){span{class:"error",role:"status","{message}"}}
-                div{class:"actions",
-                    button{type:"button",onclick:move |_|{on_change.call(original());open.set(false);},"取消"}
-                    button{type:"button",class:"primary",disabled:err.is_some(),onclick:move |_|open.set(false),"完成"}
+    let [l, r, t, b] = margins(area, full);
+    let width = full[0] - l - r;
+    let height = full[1] - t - b;
+    let mut fields = use_signal(|| [l, r, t, b].map(|n| n.to_string()));
+    let error = selection(&fields.read(), full).err();
+    rsx! {div{class:"layout-picker range-picker",
+        button{r#type:"button","aria-expanded":open(),onclick:move |_|{
+            if !open(){original.set(area); fields.set(margins(area,full).map(|n|n.to_string()));}
+            open.toggle();
+        },"打印范围 · {width:.2} × {height:.2} mm"}
+        if open(){section{class:"layout-popover",role:"group","aria-label":"四边留白",
+            div{class:"range-numbers",
+                for (i,caption) in ["左","右","上","下"].into_iter().enumerate(){
+                    label{"{caption} (mm)" input{r#type:"number",step:"any",min:"0",value:"{fields.read()[i]}",oninput:move|e|{
+                        fields.write()[i]=e.value();
+                        if let Ok(a)=selection(&fields.read(),full){on_change.call(a)}
+                    }}}
                 }
             }
-        }
+            if let Some(msg)=error.as_ref(){span{class:"error",role:"status","{msg}"}}
+            div{class:"actions",
+                button{r#type:"button",onclick:move |_|{fields.set([0;4].map(|n|n.to_string()));on_change.call(PrintArea::Full);},"恢复整张"}
+                button{r#type:"button",onclick:move |_|{on_change.call(original());open.set(false);},"取消"}
+                button{r#type:"button",class:"primary",disabled:error.is_some(),onclick:move |_|open.set(false),"完成"}
+            }
+        }}
     }}
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+    #[test]
+    fn four_margins_and_left_strip_use_reading_millimetres() {
+        let full = [30., 12.];
+        let area = selection(&["1", "1", "0.5", "0.5"].map(String::from), full).unwrap();
+        assert_eq!(
+            area,
+            PrintArea::Rect {
+                x_mm: 1.,
+                y_mm: 0.5,
+                width_mm: 28.,
+                height_mm: 11.
+            }
+        );
+        assert_eq!(
+            margins(
+                PrintArea::Edge {
+                    edge: Edge::Left,
+                    mm: 18.
+                },
+                full
+            ),
+            [0., 12., 0., 0.]
+        );
+        assert_eq!(
+            selection(&["0", "0", "0", "0"].map(String::from), full),
+            Ok(PrintArea::Full)
+        );
+    }
 }
 
 #[component]
@@ -187,27 +178,39 @@ pub fn toggle_point(mut points: Vec<usize>, index: usize) -> Vec<usize> {
     points
 }
 
+pub(crate) fn line_summary(lines: &[PrintedLine]) -> String {
+    let mut sizes = lines.iter().map(|line| line.size);
+    let Some(first) = sizes.next() else {
+        return String::new();
+    };
+    let (lo, hi) = sizes.fold((first, first), |(lo, hi), n| (lo.min(n), hi.max(n)));
+    if lo == hi {
+        format!("{} 行 · {lo} 点", lines.len())
+    } else {
+        format!("{} 行 · {lo}–{hi} 点", lines.len())
+    }
+}
+
 /// Per-line hit areas use raster coordinates so they follow the element and paper rotations.
 #[component]
 pub fn DotGaps(
     value: String,
-    lines: Vec<String>,
-    rects: Vec<[i64; 4]>,
+    lines: Vec<PrintedLine>,
     rotation: u16,
-    size: u32,
-    font: Option<String>,
     points: Vec<usize>,
     on_toggle: EventHandler<usize>,
 ) -> Element {
     let mut consumed = 0;
     let mut targets = Vec::new();
-    for (line, [x, y, w, h]) in lines.iter().zip(rects) {
+    for info in &lines {
+        let [x, y, w, h] = info.rect;
+        let line = info.text.as_str();
         let Some(byte) = value[consumed..].find(line).map(|i| consumed + i) else {
             continue;
         };
         let base = value[..byte].chars().count();
         consumed = byte + line.len();
-        let Ok(stops) = crate::core::text_carets(line, size, font.as_deref()) else {
+        let Ok(stops) = crate::core::text_carets(line, info.size, info.font.as_deref()) else {
             continue;
         };
         for (j, &t) in stops.iter().enumerate().skip(1) {

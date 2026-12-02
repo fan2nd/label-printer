@@ -1,12 +1,11 @@
 //! Device-specific operations used by the desktop print workflow.
-use crate::{core::Media, p2, printer, raster};
+use crate::{core::Media, p2, raster};
 
 pub use crate::stock::Model;
 
 impl Model {
     pub fn name(self) -> &'static str {
         match self {
-            Self::N1 => "N1",
             Self::P2 => "P2",
             Self::P0 => "P0",
         }
@@ -19,7 +18,6 @@ impl Model {
                     && matches!(media.length_mm, 22 | 30)
                     && media.canvas_size() == (crate::stock::dots_at(media.length_mm, 203), 96)
             }
-            Self::N1 => media.is_known_n1(),
             Self::P2 => media.supports_p2(),
         }
     }
@@ -38,7 +36,6 @@ impl Model {
         }
         match self {
             Self::P0 => raster::pack_rotated(svg, media, 96, 0, media.effective_cut()),
-            Self::N1 => raster::packed_n1(svg, media),
             Self::P2 => raster::packed_p2(svg, media),
         }
     }
@@ -76,15 +73,6 @@ impl Model {
         raster::preview_png(&packed, media, head)
     }
 
-    /// Subtract this offset from layout X to locate the same dot on the display.
-    pub fn preview_feed_shift(self, media: &Media) -> u32 {
-        if self == Self::N1 && media.is_known_n1() {
-            raster::N1_FEED_SHIFT
-        } else {
-            0
-        }
-    }
-
     pub fn preview_png(self, svg: &str, media: &Media) -> Result<String, String> {
         if !self.supports(media) {
             return raster::stock_preview_png(svg, media);
@@ -93,10 +81,10 @@ impl Model {
         raster::preview_png(&packed, media, self.head_dots().unwrap())
     }
 
-    pub async fn connect(self, use_usb: bool, usb_port: Option<String>) -> Result<Device, String> {
+    pub async fn connect(self, use_usb: bool) -> Result<Device, String> {
         crate::service::ensure()?;
         for _ in 0..80 {
-            if let Some(m) = crate::service::ready_id(self, use_usb, usb_port.as_deref())? {
+            if let Some(m) = crate::service::ready_id(self, use_usb)? {
                 let mut d = Self::client(m);
                 if let Device::Client(c) = &mut d {
                     c.transport = Some(if use_usb {
@@ -124,7 +112,6 @@ pub enum Device {
     #[cfg(test)]
     Recorder(std::sync::Arc<std::sync::Mutex<Vec<u8>>>),
     Client(crate::service::Client),
-    N1(printer::Printer),
     P2(p2::Printer),
     P0(crate::p0::Printer),
     P2Usb(p2::usb::Printer),
@@ -136,7 +123,6 @@ impl Device {
             #[cfg(test)]
             Self::Recorder(_) => "测试设备",
             Self::Client(c) => &c.name,
-            Self::N1(device) => device.name(),
             Self::P0(p) => &p.name,
             Self::P2Usb(p) => p.name(),
             Self::P2(device) => device.name(),
@@ -145,7 +131,6 @@ impl Device {
 
     pub fn take_disconnect_monitor(&mut self) -> Option<crate::ble_connection::DisconnectMonitor> {
         match self {
-            Self::N1(printer) => printer.take_disconnect_monitor(),
             Self::P2(printer) => printer.take_disconnect_monitor(),
             #[cfg(test)]
             Self::Recorder(_) => None,
@@ -174,7 +159,6 @@ impl Device {
             Self::Client(c) => crate::service::db::open()
                 .and_then(|db| crate::service::db::machines(&db))
                 .is_ok_and(|v| v.iter().any(|m| m.id == c.id && m.online)),
-            Self::N1(device) => device.is_connected().await,
             Self::P0(p) => p.connected().await,
             Self::P2Usb(p) => p.connected(),
             Self::P2(device) => device.is_connected().await,
@@ -201,7 +185,6 @@ impl Device {
                 Ok(())
             }
             Self::P0(_) | Self::Client(_) => Err("队列作业缺少纸张规格".into()),
-            Self::N1(device) => device.print_page(page).await,
             Self::P2Usb(p) => p.print_page(page, p2_density).await,
             Self::P2(device) => device.print_page(page, p2_density).await,
         }
@@ -212,7 +195,6 @@ impl Device {
             #[cfg(test)]
             Self::Recorder(_) => Ok(()),
             Self::P0(_) | Self::Client(_) => Ok(()),
-            Self::N1(device) => device.disconnect().await,
             Self::P2Usb(p) => {
                 p.disconnect();
                 Ok(())
