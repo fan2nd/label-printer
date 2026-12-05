@@ -70,13 +70,26 @@ pub fn AreaPicker(
     let [l, r, t, b] = margins(area, full);
     let width = full[0] - l - r;
     let height = full[1] - t - b;
+    let summary = match area {
+        PrintArea::Full => "整张".into(),
+        PrintArea::Edge { edge, mm } => format!(
+            "{}侧 {mm} mm",
+            match edge {
+                Edge::Left => "左",
+                Edge::Right => "右",
+                Edge::Top => "上",
+                Edge::Bottom => "下",
+            }
+        ),
+        PrintArea::Rect { .. } => format!("{width:.2} × {height:.2} mm"),
+    };
     let mut fields = use_signal(|| [l, r, t, b].map(|n| n.to_string()));
     let error = selection(&fields.read(), full).err();
     rsx! {div{class:"layout-picker range-picker",
         button{r#type:"button","aria-expanded":open(),onclick:move |_|{
             if !open(){original.set(area); fields.set(margins(area,full).map(|n|n.to_string()));}
             open.toggle();
-        },"打印范围 · {width:.2} × {height:.2} mm"}
+        },"打印范围 · {summary}"}
         if open(){section{class:"layout-popover",role:"group","aria-label":"四边留白",
             div{class:"range-numbers",
                 for (i,caption) in ["左","右","上","下"].into_iter().enumerate(){

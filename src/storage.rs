@@ -1,5 +1,4 @@
 use crate::core::{validate_template, Field, Media, Template};
-use directories::ProjectDirs;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     fs,
@@ -7,14 +6,25 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(crate) fn path(file: &str) -> Result<PathBuf, String> {
-    Ok(ProjectDirs::from("", "", env!("CARGO_PKG_NAME"))
-        .ok_or_else(|| "系统没有提供用户数据目录。".to_string())?
-        .data_local_dir()
-        .join(file))
+fn data_root(exe: &Path) -> Result<PathBuf, String> {
+    let mut dir = exe.parent().ok_or("无法确定程序所在目录。")?;
+    #[cfg(target_os = "macos")]
+    if dir.ends_with("Contents/MacOS") {
+        if let Some(bundle) = dir.ancestors().nth(2) {
+            if bundle.extension().is_some_and(|ext| ext == "app") {
+                dir = bundle.parent().ok_or("无法确定应用所在目录。")?;
+            }
+        }
+    }
+    Ok(dir.join("label-printer-data"))
 }
 
-fn load<T: DeserializeOwned + Default>(file: &str) -> Result<T, String> {
+pub(crate) fn path(file: &str) -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("无法定位程序：{e}"))?;
+    Ok(data_root(&exe)?.join(file))
+}
+
+pub(crate) fn load<T: DeserializeOwned + Default>(file: &str) -> Result<T, String> {
     match fs::read(path(file)?) {
         Ok(data) => {
             serde_json::from_slice(&data).map_err(|_| "本机数据无法读取，请勿覆盖原文件。".into())
@@ -23,7 +33,7 @@ fn load<T: DeserializeOwned + Default>(file: &str) -> Result<T, String> {
         Err(_) => Err("无法读取本机数据。".into()),
     }
 }
-fn save<T: Serialize + ?Sized>(file: &str, value: &T) -> Result<(), String> {
+pub(crate) fn save<T: Serialize + ?Sized>(file: &str, value: &T) -> Result<(), String> {
     let target = path(file)?;
     let dir = target.parent().ok_or("无法确定数据目录。")?;
     fs::create_dir_all(dir).map_err(|_| "无法创建用户数据目录。")?;
@@ -294,6 +304,16 @@ pub fn import_template(path: &Path) -> Result<Template, String> {
 mod tests {
     use super::*;
     use serde_json::{json, Value};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gui_bundle_and_cli_share_data() {
+        let dir = Path::new("/Volumes/Labels");
+        let expected = dir.join("label-printer-data");
+        for exe in ["label-printer", "标签.app/Contents/MacOS/label-printer"] {
+            assert_eq!(data_root(&dir.join(exe)).unwrap(), expected);
+        }
+    }
 
     #[test]
     fn catalog_ids_are_unique_and_copies_keep_their_stock() {

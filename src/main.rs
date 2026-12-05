@@ -39,13 +39,29 @@ mod workbook;
 
 #[cfg(feature = "desktop")]
 fn main() {
-    if let Err(e) = storage::path("").and_then(|dir| retired::clean_library(&dir)) {
-        eprintln!("清理旧机型数据失败：{e}");
-        std::process::exit(1);
-    }
-    if std::env::args_os().nth(1).is_some_and(|first| {
+    let cli = std::env::args_os().nth(1).is_some_and(|first| {
         !(cfg!(target_os = "macos") && first.to_string_lossy().starts_with("-psn_"))
-    }) {
+    });
+    let data = storage::path("")
+        .and_then(|dir| {
+            std::fs::create_dir_all(&dir)
+                .and_then(|_| tempfile::NamedTempFile::new_in(&dir))
+                .map_err(|e| format!("无法写入 {}：{e}", dir.display()))?;
+            retired::clean_library(&dir)?;
+            Ok(dir)
+        })
+        .unwrap_or_else(|reason| {
+            if !cli {
+                rfd::MessageDialog::new()
+                    .set_title("无法打开本机数据")
+                    .set_description(&reason)
+                    .set_level(rfd::MessageLevel::Error)
+                    .show();
+            }
+            eprintln!("{reason}");
+            std::process::exit(1);
+        });
+    if cli {
         #[cfg(windows)]
         {
             #[link(name = "kernel32")]
@@ -66,6 +82,7 @@ fn main() {
     dioxus::LaunchBuilder::desktop()
         .with_cfg(
             Config::new()
+                .with_data_directory(data.join("webview"))
                 .with_exits_when_last_window_closes(true)
                 .with_window(
                     WindowBuilder::new()

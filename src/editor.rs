@@ -7,14 +7,30 @@ pub enum Gesture {
 }
 
 /// Map a new upright element from the displayed sheet back into print coordinates.
-pub fn insert_in_view(item: &mut Field, sheet: (u32, u32), turns: u8, offset: u32, shift: u32) {
+pub fn insert_in_view(
+    item: &mut Field,
+    sheet: (u32, u32),
+    turns: u8,
+    offset: u32,
+    shift: u32,
+    insets: [u32; 4],
+) {
     let size = crate::core::editor_art(item, &Default::default(), "0001", 0)
         .map(|(bounds, _)| bounds.footprint())
         .unwrap_or((item.w, item.h));
     let (w, h) = sheet;
     let (sw, sh) = if turns % 2 == 0 { sheet } else { (h, w) };
-    let x = i64::from(offset.min(sw.saturating_sub(size.0)));
-    let y = i64::from(offset.min(sh.saturating_sub(size.1)));
+    let [left, right, top, bottom] = insets;
+    let start = |total: u32, extent: u32, near: u32, far: u32| {
+        let last = total.saturating_sub(extent);
+        i64::from(
+            offset
+                .max(near)
+                .min(last.saturating_sub(far).max(near.min(last))),
+        )
+    };
+    let x = start(sw, size.0, left, right);
+    let y = start(sh, size.1, top, bottom);
     place_in_view(item, sheet, turns, (x, y), size, shift);
 }
 
@@ -162,7 +178,7 @@ mod tests {
             let mut item = field(Kind::Rectangle);
             item.w = 24;
             item.h = 10;
-            insert_in_view(&mut item, (96, 240), turns, 8, 4);
+            insert_in_view(&mut item, (96, 240), turns, 8, 4, [0; 4]);
             let x = item.x - 4;
             let y = item.y;
             let (w, h) = item.footprint();
@@ -196,7 +212,7 @@ mod tests {
             for t in 0..4 {
                 let mut template = Template::default();
                 let mut item = original.clone();
-                insert_in_view(&mut item, template.media.canvas_size(), t, 4, 0);
+                insert_in_view(&mut item, template.media.canvas_size(), t, 4, 0, [0; 4]);
                 template.elements.push(item);
                 let restored: Template =
                     serde_json::from_slice(&serde_json::to_vec(&template).unwrap()).unwrap();

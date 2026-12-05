@@ -64,10 +64,22 @@ fn enqueue(
     let tx = c
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(err)?;
+    let id = insert_sheets(&tx, d, machine, sheets, transport)?;
+    tx.commit().map_err(err)?;
+    Ok(id)
+}
+
+fn insert_sheets(
+    tx: &rusqlite::Transaction<'_>,
+    d: &Draft,
+    machine: Option<&Machine>,
+    sheets: &[Sheet],
+    transport: Option<Transport>,
+) -> Result<String> {
     let stock = d.media.id.to_string();
     let id_target = machine.map(|m| m.id.as_str());
     let material = if let Some(m) = machine {
-        let live = db::machines(&tx)?
+        let live = db::machines(tx)?
             .into_iter()
             .find(|v| v.id == m.id && !v.ambiguous)
             .ok_or("设备身份已变，请重新选机")?;
@@ -89,12 +101,7 @@ fn enqueue(
     };
     let id = Uuid::new_v4();
     let r:Request=serde_json::from_value(serde_json::json!({"job_id":id,"device":id_target,"model":machine.map(|m|m.model).unwrap_or(d.model),"media":stock,"material":material,"title":d.title,"area":d.area,"copies":d.copies,"transport":transport})).map_err(err)?;
-    db::insert_request(
-        &tx,
-        &r,
-        "手动打印",
-        &serde_json::to_string(&r).map_err(err)?,
-    )?;
+    db::insert_request(tx, &r, "手动打印", &serde_json::to_string(&r).map_err(err)?)?;
     let id = id.to_string();
     for (i, s) in sheets.iter().enumerate() {
         let level = s.level;
@@ -107,8 +114,36 @@ fn enqueue(
         }
     }
     tx.execute("update jobs set machine=?,planned_media=?,planned_material=?,total=?,phase='ready' where id=?",params![id_target,stock,material,sheets.len()*d.copies,id]).map_err(err)?;
-    tx.commit().map_err(err)?;
     Ok(id)
+}
+
+fn direct_target(c: &Connection, d: &Draft) -> Result<Option<Machine>> {
+    let devices = candidates(db::machines(c)?, &d.media);
+    let mut online = devices.into_iter().filter(|m| m.online);
+    let target = online.next();
+    Ok(target.filter(|m| {
+        online.next().is_none() && m.model == d.model && m.media == Some(d.media.id.to_string())
+    }))
+}
+
+pub fn try_direct(d: &Draft, density: u8) -> Result<Option<String>> {
+    try_direct_on(&mut db::open()?, d, density)
+}
+
+fn try_direct_on(c: &mut Connection, d: &Draft, density: u8) -> Result<Option<String>> {
+    let Some(target) = direct_target(c, d)? else {
+        return Ok(None);
+    };
+    let sheets = prepare(d, target.model, Some(density))?;
+    let tx = c
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(err)?;
+    if direct_target(&tx, d)?.as_ref() != Some(&target) {
+        return Ok(None);
+    }
+    let id = insert_sheets(&tx, d, Some(&target), &sheets, None)?;
+    tx.commit().map_err(err)?;
+    Ok(Some(id))
 }
 
 fn candidates(mut devices: Vec<Machine>, stock: &Media) -> Vec<Machine> {
@@ -208,8 +243,7 @@ pub fn Confirm(
     let replace = machine
         .as_ref()
         .is_some_and(|m| m.media != Some(stock.id.to_string()));
-    let verb = if draft.proof { "试打" } else { "打印" };
-    let action = format!("{}{verb} {total} 张", if replace { "已换纸，" } else { "" });
+    let action = format!("{}打印 {total} 张", if replace { "已换纸并" } else { "" });
     let read = plan.read();
     let result = read
         .as_ref()
@@ -233,7 +267,7 @@ pub fn Confirm(
     };
     rsx! {
         dialog{class:"dialog native-dialog manual-print","aria-label":"手动打印",onmounted:move|e|{let _=e;let _=document::eval("const d=document.querySelector('.manual-print');d.showModal();");},oncancel:move|_|on_close.call(()),
-            div{class:"section-row",h2{if draft.proof{"试打当前页"}else{"批量打印"}}
+            div{class:"section-row",h2{if draft.proof{"打印这张"}else{"打印全部"}}
             crate::ui::layout_controls::AreaPicker{media:stock.clone(),model:machine.as_ref().map(|m|m.model).unwrap_or(draft.model),area:d.read().area,
                 on_change:move|area|{ Arc::make_mut(&mut *d.write()).area=area; }
             }}
@@ -271,10 +305,13 @@ pub fn Confirm(
 }
 
 pub fn progress(id: &str) -> Result<(String, usize, usize, String)> {
-    db::open()?
-        .query_row(
-            "select phase,done,total,case when phase='finished' and a.received=a.token then a.link || ' · ' || j.reason || ' · 回执 ' || printf('%04X',a.received) else j.reason end
-             from jobs j left join attempts a on a.id=(select max(id) from attempts where job=j.id and page=j.done) where j.id=?",
+    progress_on(&db::open()?, id)
+}
+
+fn progress_on(c: &Connection, id: &str) -> Result<(String, usize, usize, String)> {
+    c.query_row(
+            "select phase,done,total,trim(coalesce(m.alias || ' · ','') || case when phase='finished' and a.received=a.token and a.status='设备已确认' then a.link || ' · 设备已回执 ' || printf('%04X',a.received) else j.reason end,' ·')
+             from jobs j left join machines m on m.id=j.machine left join attempts a on a.id=(select max(id) from attempts where job=j.id and page=j.done) where j.id=?",
             [id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
@@ -316,6 +353,54 @@ mod tests {
         assert_eq!(default_machine(&list, &media), None);
         list[1].media = None;
         assert_eq!(default_machine(&list, &media), Some(a.id));
+    }
+    #[test]
+    fn direct_print_requires_one_online_machine_and_registered_stock() {
+        let mut c = Connection::open_in_memory().unwrap();
+        db::init(&c).unwrap();
+        let media = Media::for_model(Model::P0);
+        let draft = Draft {
+            area: Default::default(),
+            model: Model::P0,
+            media: media.clone(),
+            title: "测试".into(),
+            records: vec![format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='{}' height='{}'></svg>",
+                media.canvas_size().0,
+                media.canvas_size().1
+            )],
+            record_inputs: vec![],
+            copies: 1,
+            proof: true,
+            turns: 0,
+        };
+        let a = machine(&mut c, "A", &media);
+        db::register(&mut c, "hid:A", true, Model::P0, "A", Some("A")).unwrap();
+        let id = try_direct_on(&mut c, &draft, 1).unwrap().unwrap();
+        let jobs = db::jobs(&c).unwrap();
+        assert_eq!(jobs[0].id, id);
+        assert_eq!(jobs[0].total, 1);
+        assert_eq!(jobs[0].machine.as_ref(), Some(&a.id));
+        assert_eq!(progress_on(&c, &id).unwrap().0, "ready");
+        c.execute(
+            "update jobs set done=1,phase='finished',reason='已发送' where id=?",
+            [&id],
+        )
+        .unwrap();
+        assert!(!progress_on(&c, &id).unwrap().3.contains("设备已回执"));
+        c.execute("insert into attempts(job,page,endpoint,link,token,status,received) values(?,1,'hid:A','USB',42,'设备已确认',42)",[&id]).unwrap();
+        let result = progress_on(&c, &id).unwrap().3;
+        assert!(result.contains("USB · 设备已回执 002A"), "{result}");
+        machine(&mut c, "B", &media);
+        assert!(try_direct_on(&mut c, &draft, 1).unwrap().is_none());
+        c.execute("update endpoints set online=0 where machine<>?", [&a.id])
+            .unwrap();
+        c.execute("update machines set media=null where id=?", [&a.id])
+            .unwrap();
+        assert!(try_direct_on(&mut c, &draft, 1).unwrap().is_none());
+        c.execute("update endpoints set online=0", []).unwrap();
+        assert!(try_direct_on(&mut c, &draft, 1).unwrap().is_none());
+        assert_eq!(db::jobs(&c).unwrap().len(), 1);
     }
     #[test]
     fn new_roll_and_exact_reviewed_batch_commit_together() {

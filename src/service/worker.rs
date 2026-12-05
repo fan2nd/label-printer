@@ -195,7 +195,15 @@ async fn send(
         print_p0(&c, id, p, &bytes, key).await?;
     } else {
         match printer.print_page(&bytes, level).await {
-            Ok(()) => finish_page(&c, id, "已发送")?,
+            Ok(()) => finish_page(
+                &c,
+                id,
+                if key.starts_with("ble:") {
+                    "BLE · 已发送"
+                } else {
+                    "USB · 已发送"
+                },
+            )?,
             Err(e) => {
                 c.execute(
                     "update jobs set phase='uncertain',reason=? where id=?",

@@ -232,7 +232,7 @@ dialog.native-dialog {position:fixed; inset:0; margin:auto; height:max-content; 
 @media(max-width:680px) {
   .workspace {grid-template: auto minmax(0,1fr) / minmax(0,1fr);align-content:stretch}
   .compact-panes {display:flex;align-items:center;gap:var(--s1);padding:var(--s1) var(--s2);border-block:1px solid var(--line)}
-  .compact-panes img {width:90px;height:36px;object-fit:contain;margin-left:auto;image-rendering:pixelated}
+  .compact-panes .compact-paper-preview {width:90px;height:36px;object-fit:contain;margin-left:auto;image-rendering:pixelated}
   .compact-panes [aria-pressed=true] {border-color:var(--blue);color:var(--blue)}
   .workspace:not([data-pane="组件"]) > .palette,
   .workspace:not([data-pane="画布"]) > .editor,
@@ -301,3 +301,14 @@ body:not(:has(.range-picker .layout-popover)) .editor .print-area-guide{display:
 .canvas-content-hint span{white-space:nowrap;transform:rotate(var(--hint-turn));background:var(--surface)}
 .element-content input:focus::placeholder{color:transparent;opacity:0}
 .app:has(.element-content input:focus) .canvas-element[aria-pressed=true] .canvas-content-hint{visibility:hidden}
+
+.safety-inputs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));grid-template-areas:". t ." "l . r" ". b .";gap:2px}
+.safety-inputs label:nth-child(1){grid-area:l}.safety-inputs label:nth-child(2){grid-area:r}
+.safety-inputs label:nth-child(3){grid-area:t}.safety-inputs label:nth-child(4){grid-area:b}
+.safety-guide{position:absolute;z-index:1;pointer-events:none;border:1px dashed #616b7a;box-sizing:border-box}
+.safety-warning{color:#865000}
+.safety-guide[data-left=true]{border-left:2px solid #985800}.safety-guide[data-right=true]{border-right:2px solid #985800}
+.safety-guide[data-top=true]{border-top:2px solid #985800}.safety-guide[data-bottom=true]{border-bottom:2px solid #985800}
+@media(max-width:680px),(max-height:700px){
+  .inspector .safety-picker .layout-popover{position:fixed;top:50%;left:50%;right:auto;transform:translate(-50%,-50%);z-index:20}
+}
