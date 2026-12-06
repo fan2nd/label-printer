@@ -59,3 +59,9 @@ Microduck 的控制面采用每个服务持有自己的 Unix socket，调用方�
 2026-12-02 用户确认桌面与中心同进程时关窗全部退出。窗口连接独立无头中心时仅退出窗口进程。
 
 macOS 已验证独立桌面启动时仅有一个应用进程，关闭最后一个窗口后本地 socket 停止响应。先启动无头中心再打开桌面时，进程数从一变为二，关窗后仅剩原无头进程且仍响应。验证使用隔离任务数据库并关闭硬件扫描。当前 Unix socket 用于确认已有中心就绪，作业和回执仍使用共享 SQLite 队列。完整本地 RPC 与 HTTP MCP 的交付单独跟踪。
+
+## macOS 单应用包部署
+
+2026-12-06 用户确认用 cargo-bundle 替换 Makefile，采用默认构建，部署时只复制 label-printer.app。沿用 PROC-START-001 和 PORTABLE-DATA-001。桌面、命令行与无头中心共用包内程序，数据存放在应用包同级。Cargo.toml 提供包标识、许可资源和蓝牙声明片段，版本跟随 Cargo 包版本。
+
+本机使用 cargo-bundle 0.12.0 运行 cargo bundle --release，默认生成 app 和 dmg。原始 app 严格签名检查失败，按 README 执行 codesign 本机临时签名后通过。仅复制签名后的 app 至空目录，检查了两条蓝牙权限说明和两个字体许可文件。由其他工作目录调用 media、service run、service jobs，验证同级数据目录和本地套接字握手。退出无头服务后通过 macOS open 启动副本，检测到一个 1470 × 833 窗口及打印中心响应，已关闭测试副本。96 项测试通过。未连接远端 Mac mini，未试打。

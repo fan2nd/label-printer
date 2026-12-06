@@ -4,6 +4,14 @@ version = "0.3.0"
 edition = "2021"
 license = "MIT"
 
+[package.metadata.bundle]
+name = "label-printer"
+identifier = "com.fan2nd.label-printer"
+resources = ["assets/fonts/OFL.txt", "assets/fonts/FreeType-LICENSE.txt"]
+
+[package.metadata.bundle.osx]
+info_plist_exts = ["assets/bluetooth.plist.fragment"]
+
 [features]
 default = ["desktop"]
 desktop = ["dep:rusqlite", "dep:rumqttc", "ble", "dep:clap", "dep:dioxus", "dep:rfd"]

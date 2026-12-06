@@ -5,21 +5,37 @@
 当前提供德佟 P0 和 P2（USB HID、BLE）打印驱动。设备连接、耗材匹配、点阵转换和逐张发送通过 `src/device.rs` 接入；预览、模板和批量任务共用同一套流程。
 
 
-## macOS 启动
+## macOS 打包与部署
 
-在项目根目录运行 `make mac-app`，然后在 Finder 双击 `target/release/label-printer.app` 打开工作台。旁边无扩展名的可执行文件供终端调用。使用蓝牙连接时允许蓝牙访问。
+开发机首次安装打包工具，运行 `cargo install cargo-bundle --version 0.12.0 --locked`。在项目根目录生成应用包并做本机临时签名：
 
-用户模板、装纸记录、队列和编辑器设置统一存放在可执行文件旁的 `label-printer-data/`。macOS 应用使用 `.app` 旁的同名目录，与同目录的 CLI 共享。请把程序放在有写权限的位置。
+```sh
+cargo bundle --release
+app=target/release/bundle/osx/label-printer.app
+codesign --force --sign - "$app"
+codesign --verify --strict "$app"
+```
+
+只部署 `label-printer.app`。将它复制到目标 Mac 上有写权限的目录，例如 `~/Applications/`。更新时等任务结束，退出应用和无头服务后替换整个应用包。用户模板、装纸记录、队列和编辑器设置位于应用包旁的 `label-printer-data/`。沿用原部署目录即可继续读取原数据。
+
+在 Finder 双击应用打开工作台，首次使用蓝牙时允许访问。下文的 `label-printer` 命令均可直接调用包内程序。在目标 Mac 的终端中可为当前会话设置别名：
+
+```sh
+alias label-printer="$HOME/Applications/label-printer.app/Contents/MacOS/label-printer"
+label-printer service devices
+```
+
+要单独运行无头打印中心，执行 `label-printer service run`。登录启动项的可执行路径填写包内程序的绝对路径，参数分别为 `service` 和 `run`。
 
 ## 命令行
 
 直接启动打开桌面工作台。传入子命令可在终端查看规格、生成点阵 PNG 或打印一张。以下示例使用 P2 与 40 × 30 mm 标签。
 
 ```sh
-target/release/label-printer media
-target/release/label-printer preview p2 /tmp/label.png --template label.json
-target/release/label-printer print p2 usb --template label.json
-target/release/label-printer print p2 ble --template label.json
+label-printer media
+label-printer preview p2 /tmp/label.png --template label.json
+label-printer print p2 usb --template label.json
+label-printer print p2 ble --template label.json
 ```
 
 桌面导出的模板可用 `--template` 读取，序号默认取 0001，当前命令只处理单张内容。运行 `--help` 查看连接方式和用法。失败信息写入标准错误并返回非零退出码。
@@ -29,8 +45,8 @@ target/release/label-printer print p2 ble --template label.json
 CLI 与桌面共用本机模板库。`templates` 列出名称，`--saved` 按名称载入。文件模板和本机模板都可重复使用 `--set 字段=值` 填写变量，用 `--seq` 设置本张序号。例如模板内容为「{名称} {seq}」时可运行：
 
 ```sh
-target/release/label-printer templates
-target/release/label-printer preview p2 /tmp/label.png --saved '物料标签' --set '名称=接线端子' --seq 0018
+label-printer templates
+label-printer preview p2 /tmp/label.png --saved '物料标签' --set '名称=接线端子' --seq 0018
 ```
 
 ## Windows x64
@@ -94,7 +110,7 @@ CLI 和任务 JSON 使用同一范围规则。例如 `--area 2,1,18,10` 对应 `
 - 在「数据 → 导入表格」选择 Excel（.xlsx、.xls、.xlsm）或 UTF-8 CSV，也可以直接粘贴 CSV。Excel 取工作表第一行有内容的行作表头，跳过空行，多工作表可切换。
 - 表头优先按字段名匹配，再识别常见写法，如 MPN 对应型号、Footprint 对应封装。只有缺列或有歧义的字段需要指定列，也可给整批填写固定值。没有引用的列不会印到标签上。
 - 使用「保存模板」加入本机列表，用模板面板的「导出」得到可移交的版本化 JSON。新版导出 v2，可读取 v1 模板。文件保存介质和全部元素（保留 `{seq}`、表格字段占位符），不保存导入的表格数据、当前张数或蓝牙设备。另一台机器可用「导入模板」打开，若希望加入本机列表再点保存。
-- 模板写入本机用户应用数据目录的 `templates.json`。模板保存纸张尺寸与可打印点数。此版本不读取旧浏览器版的站点存储。
+- 模板写入程序旁数据目录的 `templates.json`。模板保存纸张尺寸与可打印点数。此版本不读取旧浏览器版的站点存储。
 - 编辑时的排版警告用于即时修正；连接、读写、保存、打印等已执行操作失败时出现独立弹窗。右下角「确认」只关闭提示，不重试、不重发，不改变已有数据。
 - P0 和 P2 蓝牙意外断开时会弹窗提示，并展开连接面板。批量打印会停止发送后续标签，并显示已确认或已发送的张数。
 - P2 可在顶栏设备按钮旁选择打印浓度（1～15，默认 1）。USB 和蓝牙共用该设置，命令行打印可用 `--density 10` 指定。

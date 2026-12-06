@@ -1,0 +1,2 @@
+    <key>NSBluetoothAlwaysUsageDescription</key><string>连接标签打印机并发送标签。</string>
+    <key>NSBluetoothPeripheralUsageDescription</key><string>连接标签打印机并发送标签。</string>
