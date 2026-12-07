@@ -112,56 +112,87 @@ pub(crate) fn ink_mask(svg: &str) -> Result<Vec<bool>, String> {
         .collect())
 }
 
-#[derive(Clone)]
-pub struct RangeLabel {
-    pub page: Vec<u8>,
-    pub preview: String,
+/// Physical samples use head coordinates: the first feed row is at the top.
+pub fn sample_page(model: crate::stock::Model, m: &Media, art: &str) -> Result<Vec<u8>, String> {
+    let (feed, across) = m.canvas_size();
+    let head = model.head_dots().unwrap();
+    if across > head {
+        return Err("标签超过打印头宽度".into());
+    }
+    let svg=format!("<svg xmlns='http://www.w3.org/2000/svg' width='{feed}' height='{across}'><rect width='100%' height='100%' fill='white'/><g transform='translate(0 {across}) rotate(-90)'>{art}</g></svg>");
+    pack_rotated(&svg, m, head, 0, &Default::default())
 }
 
-/// Calibration coordinates are the physical head dots (left to right) and
-/// feed rows (first to last). Both target widths and their head offsets are byte-aligned.
-pub fn range_label(
-    model: crate::stock::Model,
-    media: &Media,
-    usb: bool,
-) -> Result<RangeLabel, String> {
-    use crate::stock::Model;
-    use std::borrow::Cow;
-    let (along, across) = media.canvas_size();
-    let svg: Cow<'_, str> = match model {
-        Model::P2
-            if media.supports_p2()
-                && (media.width_mm, media.length_mm, along, across) == (40, 30, 240, 320) =>
-        {
-            include_str!("../assets/p2-range-40x30.svg")
-                .replace(">P2<", if usb { ">P2 USB<" } else { ">P2 BLE<" })
-                .into()
+pub fn range_label(model: crate::stock::Model, m: &Media) -> Result<Vec<u8>, String> {
+    use std::fmt::Write;
+    let (h, w) = m.canvas_size();
+    let step = crate::stock::dots_at(1, m.dpi);
+    let mut art = String::new();
+    // Each ruler advances one row per stair. Main ticks grow inward only.
+    for (span, depth, transform) in [
+        (w, h, String::new()),
+        (w, h, format!("translate(0 {h}) scale(1 -1)")),
+        (h, w, "matrix(0 1 1 0 0 0)".into()),
+        (h, w, format!("matrix(0 1 -1 0 {w} 0)")),
+    ] {
+        let mid = span / 2;
+        let length = (depth.saturating_sub(48) / 2).max(depth / 4).min(10 * step);
+        write!(art, "<g transform='{transform}'>").unwrap();
+        for d in 0..length {
+            let x = mid + 2 + 2 * (d % step);
+            let tick = if d % step < 2 {
+                17
+            } else if d % step == step / 2 {
+                10
+            } else {
+                3
+            };
+            write!(
+                art,
+                "<path d='M{x} {d}h4v1h-4Z M{mid} {d}h-{tick}v1h{tick}Z'/>"
+            )
+            .unwrap();
         }
-        Model::P0 => return Err("P0 暂无边界标定图。".into()),
-        Model::P2 => return Err("标定标签需要 P2 的 40 × 30 mm 耗材。".into()),
+        art.push_str("</g>");
+    }
+    let x = w / 2;
+    write!(art, "<path d='M{} 3l7 9h-5v8h-4v-8h-5Z'/>", x + 28).unwrap();
+    let title = if w >= 200 {
+        format!("{model:?}  {} × {} mm", m.width_mm, m.length_mm)
+    } else {
+        format!("{model:?}")
     };
-    let width_bytes = across as usize / 8;
-    let head_bytes = model.head_dots().unwrap() as usize / 8;
-    let left = (head_bytes - width_bytes) / 2;
-    let ink = ink_mask(&svg)?;
-    let mut page = vec![0; head_bytes * along as usize];
-    let mut pixels = Vec::with_capacity(width_bytes * along as usize);
-    for (row, dots) in page
-        .chunks_exact_mut(head_bytes)
-        .zip(ink.chunks_exact(across as usize))
+    let label = crate::thermal_font::shape(&title, 12, Some(LABEL_FONT))?;
+    if label.width <= w.saturating_sub(2 * (w.saturating_sub(48) / 2).min(10 * step))
+        && label.height <= h
     {
-        for (byte, group) in row[left..left + width_bytes]
-            .iter_mut()
-            .zip(dots.chunks_exact(8))
-        {
-            *byte = group
-                .iter()
-                .fold(0, |value, &black| (value << 1) | u8::from(black));
-            pixels.push(!*byte);
+        let image = crate::picture::monochrome_image(label.width, label.height, &label.ink)?;
+        write!(
+            art,
+            "<g transform='translate({} {})'>{image}</g>",
+            (w - label.width) / 2,
+            (h - label.height) / 2
+        )
+        .unwrap();
+    }
+    sample_page(model, m, &art)
+}
+
+pub fn head_preview(page: &[u8], m: &Media, model: crate::stock::Model) -> Result<String, String> {
+    let (feed, across) = m.canvas_size();
+    let head = model.head_dots().unwrap();
+    let stride = across.div_ceil(8) as usize;
+    let offset = (head - across) as usize / 2;
+    let mut bits = vec![0xff; stride * feed as usize];
+    for (y, row) in page.chunks_exact(head.div_ceil(8) as usize).enumerate() {
+        for x in 0..across as usize {
+            let dot = offset + x;
+            if row[dot / 8] & (0x80 >> (dot % 8)) != 0 {
+                bits[y * stride + x / 8] &= !(0x80 >> (x % 8));
+            }
         }
     }
-    let preview = grayscale_png(across, along, png::BitDepth::One, &pixels)?;
-    Ok(RangeLabel { page, preview })
+    grayscale_png(across, feed, png::BitDepth::One, &bits)
 }
 
 pub fn packed_p2(svg: &str, media: &Media) -> Result<Vec<u8>, String> {
@@ -399,54 +430,33 @@ mod tests {
 
     #[test]
     fn calibration_feed_rows_and_head_bits_match_the_upright_preview() {
-        use crate::stock::Model;
-        for (model, media) in [(Model::P2, Media::p2_40x30())] {
-            let card = range_label(model, &media, true).unwrap();
-            let (h, w) = media.canvas_size();
-            let stride = model.head_dots().unwrap() as usize / 8;
-            let margin = (stride - w as usize / 8) / 2;
-            assert_eq!(card.page.len(), h as usize * stride);
-            let mut dots = Vec::new();
-            for (y, row) in card.page.chunks_exact(stride).enumerate() {
-                assert!(row[..margin]
-                    .iter()
-                    .chain(&row[stride - margin..])
-                    .all(|&b| b == 0));
-                for x in 0..w as usize {
-                    if row[margin + x / 8] & (0x80 >> (x % 8)) != 0 {
-                        dots.push((x as u32, y as u32));
+        for (model, m, _) in crate::core::builtin_media() {
+            let (h, w) = m.canvas_size();
+            let page = range_label(*model, m).unwrap();
+            let head = model.head_dots().unwrap();
+            assert_eq!(page.len(), (h * head / 8) as usize);
+            let dots = preview_dots(&head_preview(&page, m, *model).unwrap(), (w, h));
+            let mut expected = vec![];
+            for y in 0..h {
+                for bit in 0..head {
+                    if page[((y * head + bit) / 8) as usize] & (128 >> (bit % 8)) != 0 {
+                        expected.push((bit - (head - w) / 2, y));
                     }
                 }
             }
-            assert_eq!(dots, preview_dots(&card.preview, (w, h)));
-            let at = |x: usize, y: usize| {
-                card.page[y * stride + margin + x / 8] & (0x80 >> (x % 8)) != 0
-            };
-            let (y_ruler_x, x_ruler_y, x_step_height, y_depth, x_depth) = match model {
-                Model::P0 => unreachable!(),
-                Model::P2 => (148, 104, 3, 80, 80),
-            };
-            for d in 0..y_depth {
-                for i in 0..8 {
-                    let x = y_ruler_x + 3 * i;
-                    assert_eq!(at(x, d), d % 8 == i);
-                    assert_eq!(at(x, h as usize - 1 - d), d % 8 == i);
-                }
-            }
-            for d in 0..x_depth {
-                for i in 0..8 {
-                    let y = x_ruler_y + x_step_height * i;
-                    assert_eq!(at(d, y), d % 8 == i);
-                    assert_eq!(at(w as usize - 1 - d, y), d % 8 == i);
+            assert_eq!(dots, expected);
+            for d in 0..8 {
+                let shift = 2 + 2 * d;
+                for xy in [
+                    (w / 2 + shift, d),
+                    (w / 2 + shift, h - 1 - d),
+                    (d, h / 2 + shift),
+                    (w - 1 - d, h / 2 + shift),
+                ] {
+                    assert!(dots.contains(&xy), "{model:?} {xy:?}");
                 }
             }
         }
-        let media = Media::p2_40x30();
-        assert_ne!(
-            range_label(Model::P2, &media, true).unwrap().page,
-            range_label(Model::P2, &media, false).unwrap().page
-        );
-        assert!(range_label(Model::P2, &Media::p2(), false).is_err());
     }
 
     #[test]

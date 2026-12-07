@@ -148,14 +148,8 @@ impl Printer {
     pub fn disconnect(&mut self) {
         self.device.take();
     }
-    pub async fn print_page(&mut self, page: &[u8], density: u8) -> Result<(), String> {
-        let rows = super::bitmap_messages(page)?;
-        let messages: Vec<_> = super::SETUP
-            .iter()
-            .map(|m| m.to_vec())
-            .chain([super::density_command(density)?.to_vec()])
-            .chain(rows)
-            .collect();
+    pub async fn print_page(&mut self, page: &[u8]) -> Result<(), String> {
+        let messages = page_messages(page)?;
         let device = self.device.take().ok_or("USB HID 已断开。")?;
         self.device = Some(
             tokio::task::spawn_blocking(move || -> Result<_, String> {
@@ -189,4 +183,12 @@ mod tests {
         assert_eq!(&r[..6], &[0x1e, 4, 0x1f, 0x79, 0, 0x86]);
         assert!(r[6..].iter().all(|b| *b == 0));
     }
+}
+
+pub(super) fn page_messages(page: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    Ok(super::SETUP
+        .iter()
+        .map(|m| m.to_vec())
+        .chain(super::bitmap_messages(page)?)
+        .collect())
 }

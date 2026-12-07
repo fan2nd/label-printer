@@ -165,28 +165,23 @@ impl Device {
         }
     }
 
-    pub async fn print_stock(
-        &mut self,
-        page: &[u8],
-        level: u8,
-        stock: &Media,
-    ) -> Result<(), String> {
+    pub async fn print_stock(&mut self, page: &[u8], stock: &Media) -> Result<(), String> {
         match self {
-            Self::Client(c) => c.send(page, level, stock).await,
-            _ => self.print_page(page, level).await,
+            Self::Client(c) => c.send(page, stock).await,
+            _ => self.print_page(page).await,
         }
     }
-    pub async fn print_page(&mut self, page: &[u8], p2_density: u8) -> Result<(), String> {
+    pub async fn print_page(&mut self, page: &[u8]) -> Result<(), String> {
         match self {
             #[cfg(test)]
             Self::Recorder(log) => {
-                log.lock().unwrap().push(p2_density);
+                log.lock().unwrap().push(page[0]);
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                 Ok(())
             }
             Self::P0(_) | Self::Client(_) => Err("队列作业缺少纸张规格".into()),
-            Self::P2Usb(p) => p.print_page(page, p2_density).await,
-            Self::P2(device) => device.print_page(page, p2_density).await,
+            Self::P2Usb(p) => p.print_page(page).await,
+            Self::P2(device) => device.print_page(page).await,
         }
     }
 
@@ -194,7 +189,8 @@ impl Device {
         match self {
             #[cfg(test)]
             Self::Recorder(_) => Ok(()),
-            Self::P0(_) | Self::Client(_) => Ok(()),
+            Self::P0(p) => p.disconnect().await,
+            Self::Client(_) => Ok(()),
             Self::P2Usb(p) => {
                 p.disconnect();
                 Ok(())

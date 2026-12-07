@@ -16,7 +16,7 @@ fn data_root(exe: &Path) -> Result<PathBuf, String> {
             }
         }
     }
-    Ok(dir.join("label-printer-data"))
+    Ok(dir.join("data"))
 }
 
 pub(crate) fn path(file: &str) -> Result<PathBuf, String> {
@@ -309,8 +309,11 @@ mod tests {
     #[test]
     fn gui_bundle_and_cli_share_data() {
         let dir = Path::new("/Volumes/Labels");
-        let expected = dir.join("label-printer-data");
-        for exe in ["label-printer", "标签.app/Contents/MacOS/label-printer"] {
+        let expected = dir.join("data");
+        for exe in [
+            "LabelPrinter",
+            "LabelPrinter.app/Contents/MacOS/LabelPrinter",
+        ] {
             assert_eq!(data_root(&dir.join(exe)).unwrap(), expected);
         }
     }

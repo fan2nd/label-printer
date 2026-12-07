@@ -1,10 +1,9 @@
 pub mod db;
 mod discovery;
 mod page;
+pub mod web;
 const MISSING_ARTWORK: &str = "请使用模板重新提交";
 pub mod manual;
-mod mqtt;
-pub mod panel;
 mod worker;
 use crate::core::{Media, Row, Template};
 use crate::device::{Device, Model};
@@ -63,8 +62,6 @@ pub struct Request {
     #[serde(default = "one")]
     pub copies: usize,
     #[serde(default)]
-    pub density: Option<u8>,
-    #[serde(default)]
     pub(crate) raster: Option<Vec<u8>>,
 }
 impl Request {
@@ -86,7 +83,7 @@ pub fn ensure() -> Result<()> {
     start_background().map(|_| ())
 }
 
-fn start_background() -> Result<bool> {
+pub(crate) fn start_background() -> Result<bool> {
     let Some(owner) = claim()? else {
         return Ok(false);
     };
@@ -190,15 +187,26 @@ fn serve(
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(err)?;
             tokio::task::spawn_local(async move {
                 while let Ok((mut client, _)) = listener.accept().await {
-                    let _ = client.write_all(b"LP1\n").await;
+                    if client.write_all(b"LP1\n").await.is_ok() {
+                        tokio::task::spawn_local(web::socket(client));
+                    }
                 }
             });
         }
         let devices = discovery::Devices::default();
         let scans = discovery::Scans::default();
-        tokio::task::spawn_local(discovery::ble(devices.clone(), scans.ble.clone()));
-        tokio::task::spawn_local(discovery::usb(devices.clone(), scans.usb.clone()));
-        tokio::task::spawn_local(mqtt::listen());
+        tokio::task::spawn_local(discovery::release_paused(devices.clone()));
+        tokio::task::spawn_local(discovery::discover(
+            devices.clone(),
+            scans.ble.clone(),
+            false,
+        ));
+        tokio::task::spawn_local(discovery::discover(
+            devices.clone(),
+            scans.usb.clone(),
+            true,
+        ));
+        web::start()?;
         if let Some(ready) = ready {
             ready.send(Ok(())).map_err(err)?;
         }
@@ -243,9 +251,6 @@ enum Action {
     Resume {
         id: Uuid,
         action: String,
-    },
-    Broker {
-        file: std::path::PathBuf,
     },
     Preview {
         file: std::path::PathBuf,
@@ -336,9 +341,6 @@ impl Args {
                     wait_job(id)?;
                 }
             }
-            Action::Broker { file } => {
-                mqtt::configure(&c, &std::fs::read_to_string(file).map_err(err)?)?
-            }
             Action::Submit { file } => {
                 let r: Request =
                     serde_json::from_slice(&std::fs::read(file).map_err(err)?).map_err(err)?;
@@ -381,7 +383,7 @@ fn set_stock(c: &rusqlite::Connection, id: &str, media: Uuid, material: &str) ->
         .ok_or("设备不存在")?;
     if !media_list()?
         .iter()
-        .any(|s| s.id == media && m.model.supports(s))
+        .any(|s| s.id == media && m.model.offers(s))
     {
         return Err("设备不支持该纸型".into());
     }
@@ -426,7 +428,7 @@ pub struct Client {
     pub name: String,
 }
 impl Client {
-    pub async fn send(&self, pixels: &[u8], level: u8, media: &Media) -> Result<()> {
+    pub async fn send(&self, pixels: &[u8], media: &Media) -> Result<()> {
         let mut c = db::open()?;
         let id = Uuid::new_v4();
         let m = db::machines(&c)?
@@ -453,7 +455,6 @@ impl Client {
             template: None,
             copies: 1,
             breaks: Default::default(),
-            density: Some(level),
             raster: Some(pixels.to_vec()),
         };
         db::submit_from(&mut c, &r, "本机打印")?;

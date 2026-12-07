@@ -1,5 +1,5 @@
 //! Build the P2 BLE page before the transport slices it at ATT write boundaries.
-use super::{density_command, validate_bitmap, SETUP, STRIDE};
+use super::{validate_bitmap, SETUP, STRIDE};
 
 const RUNS: [usize; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 24, 36, 48, 120];
 
@@ -55,10 +55,9 @@ fn difference(previous: &[u8], row: &[u8]) -> Vec<u8> {
     out
 }
 
-pub(super) fn encode(page: &[u8], density: u8) -> Result<Vec<u8>, String> {
+pub(super) fn encode(page: &[u8]) -> Result<Vec<u8>, String> {
     validate_bitmap(page)?;
     let mut out = SETUP.concat();
-    out.extend(density_command(density)?);
     let mut rows = page.chunks_exact(STRIDE).peekable();
     let mut previous = None;
     while let Some(row) = rows.next() {
@@ -103,13 +102,13 @@ mod tests {
     }
 
     fn restored(page: &[u8], capacity: usize) -> (Vec<u8>, usize) {
-        let stream = encode(page, 1).unwrap();
+        let stream = encode(page).unwrap();
         let wire = stream
             .chunks(capacity)
             .flatten()
             .copied()
             .collect::<Vec<_>>();
-        let mut cmd = &wire[SETUP.concat().len() + density_command(1).unwrap().len()..];
+        let mut cmd = &wire[SETUP.concat().len()..];
         let mut output = Vec::new();
         let mut last = [0; STRIDE];
         let mut differences = 0;

@@ -4,9 +4,14 @@ version = "0.3.0"
 edition = "2021"
 license = "MIT"
 
+[[bin]]
+name = "LabelPrinter"
+path = "src/main.rs"
+
 [package.metadata.bundle]
-name = "label-printer"
+name = "LabelPrinter"
 identifier = "com.fan2nd.label-printer"
+icon = ["assets/label-printer.svg"]
 resources = ["assets/fonts/OFL.txt", "assets/fonts/FreeType-LICENSE.txt"]
 
 [package.metadata.bundle.osx]
@@ -14,12 +19,21 @@ info_plist_exts = ["assets/bluetooth.plist.fragment"]
 
 [features]
 default = ["desktop"]
-desktop = ["dep:rusqlite", "dep:rumqttc", "ble", "dep:clap", "dep:dioxus", "dep:rfd"]
+desktop = [
+    "ble", "dep:socket2", "dep:axum", "dep:sha2", "dep:hostname", "dep:rusqlite",
+    "dep:clap", "dep:rfd", "dep:tao", "dep:tray-icon", "dep:webbrowser",
+]
 ble = ["dep:hidapi", "dep:btleplug", "dep:futures", "dep:tokio", "dep:dbus"]
 
 [dependencies]
+tao = { version = "0.34", optional = true }
+tray-icon = { version = "0.21", optional = true }
+webbrowser = { version = "1", optional = true }
+socket2 = { version = "0.6", optional = true }
+axum = { version = "0.8", features = ["ws"], optional = true }
+sha2 = { version = "0.10", optional = true }
+hostname = { version = "0.4", optional = true }
 rusqlite = {version="0.37",features=["bundled"],optional=true}
-rumqttc = {version="0.25",default-features=false,features=["use-rustls"],optional=true}
 clap = { version = "4", features = ["derive"], optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
 serde = { version = "1.0", features = ["derive", "rc"] }
@@ -34,12 +48,11 @@ barcoders = "2.0"
 tempfile = "3"
 roxmltree = "0.21"
 resvg = { version = "0.49", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
-dioxus = { version = "=0.7.10", features = ["desktop"], optional = true }
 rfd = { version = "0.17", optional = true }
 hidapi = { version = "2.6.6", optional = true }
 btleplug = { version = "0.13.5", optional = true }
 futures = { version = "0.3", optional = true }
-tokio = { version = "1", features = ["time", "rt", "sync"], optional = true }
+tokio = { version = "1", features = ["time", "rt", "sync", "net", "io-util", "macros"], optional = true }
 uuid = { version = "1", features = ["serde", "v4"] }
 calamine = { version = "0.38", default-features = false }
 

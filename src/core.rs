@@ -353,7 +353,8 @@ impl Template {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
 pub struct Sequence {
     pub start: i64,
     pub step: i64,
@@ -517,7 +518,7 @@ pub(crate) fn validate_template(template: &Template) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) use crate::thermal_font::{carets as text_carets, measure as measure_text};
+pub(crate) use crate::thermal_font::measure as measure_text;
 
 /// Final ink bounds and typography for a physical line of label text.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -24,20 +24,13 @@ const STRIDE: usize = 48;
 const MAX_ROWS: usize = 1600;
 
 // Setup commands for one die-cut label.
-pub const DEFAULT_DENSITY: u8 = 1;
-const SETUP: [&[u8]; 4] = [
+const SETUP: [&[u8]; 5] = [
     &[0x1f, 0x20, 2, 0, 1, 0x88], // start page 1
     &[0x1f, 0x27, 1, STRIDE as u8, 0x88],
     &[0x1f, 0x42, 1, 2, 0x88],          // gap media
     &[0x1f, 0x45, 2, 0xff, 0xff, 0x88], // automatic gap length
+    &[0x1f, 0x43, 1, 8, 0xb3],          // Level 9, zero-based. Set once before any rows.
 ];
-
-fn density_command(level: u8) -> Result<[u8; 5], String> {
-    if !(1..=15).contains(&level) {
-        return Err("P2 打印浓度须为 1～15。".into());
-    }
-    Ok([0x1f, 0x43, 1, level - 1, !(0x44 + (level - 1))])
-}
 
 fn validate_bitmap(pixels: &[u8]) -> Result<(), String> {
     if pixels.is_empty() || pixels.len() % STRIDE != 0 || pixels.len() > STRIDE * MAX_ROWS {
@@ -181,8 +174,8 @@ impl Printer {
         Ok(())
     }
 
-    pub async fn print_page(&mut self, pixels: &[u8], density: u8) -> Result<(), String> {
-        let stream = ble_page::encode(pixels, density)?;
+    pub async fn print_page(&mut self, pixels: &[u8]) -> Result<(), String> {
+        let stream = ble_page::encode(pixels)?;
         if !self.is_connected().await {
             return Err("P2 已断开，请重新连接。".into());
         }
@@ -228,16 +221,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn density_levels_encode_the_default_and_both_limits() {
-        for (level, value) in [(DEFAULT_DENSITY, 0), (5, 4), (9, 8), (15, 14)] {
-            assert_eq!(
-                density_command(level).unwrap(),
-                [0x1f, 0x43, 1, value, !(0x44 + value)]
-            );
+    fn both_transports_set_nine_once_before_the_first_row() {
+        let mut page = vec![0; STRIDE * 240];
+        page[STRIDE..STRIDE * 130].fill(0xff);
+        for wire in [
+            usb::page_messages(&page).unwrap().concat(),
+            ble_page::encode(&page).unwrap(),
+        ] {
+            let offsets: Vec<_> = wire
+                .windows(3)
+                .enumerate()
+                .filter_map(|(i, w)| (w == [0x1f, 0x43, 1]).then_some(i))
+                .collect();
+            assert_eq!(offsets, [22]);
+            assert_eq!(&wire[22..27], &[0x1f, 0x43, 1, 8, 0xb3]);
         }
-        assert_eq!(density_command(5).unwrap(), [0x1f, 0x43, 1, 4, 0xb7]); // Official P2 capture
-        assert!(density_command(0).is_err());
-        assert!(density_command(16).is_err());
     }
 
     #[test]
@@ -254,11 +252,9 @@ mod tests {
     fn ble_batches_the_captured_solid_page_and_preserves_its_rows() {
         let mut row = [0; STRIDE];
         row[4..44].fill(0xff);
-        let density = density_command(1).unwrap();
-        let stream = ble_page::encode(&row.repeat(240), 1).unwrap();
+        let stream = ble_page::encode(&row.repeat(240)).unwrap();
         let expected = [
             SETUP.concat(),
-            density.to_vec(),
             vec![0x1f, 0x2b, 4, 40],
             vec![0xff; 40],
             vec![0x1f, 0x2e, 0xc0, 0xee, 0x0c],
@@ -269,7 +265,6 @@ mod tests {
 
     #[test]
     fn ble_repeat_count_boundaries_and_blank_runs() {
-        let density = density_command(1).unwrap();
         for (count, repeat) in [
             (1, vec![]),
             (2, vec![0]),
@@ -282,7 +277,7 @@ mod tests {
             let mut page = row.repeat(count);
             page.extend([0; STRIDE]);
             page.extend(row);
-            let stream = ble_page::encode(&page, 1).unwrap();
+            let stream = ble_page::encode(&page).unwrap();
             let mut expected = vec![0x1f, 0x2b, 2, 1, 1];
             if !repeat.is_empty() {
                 expected.extend([0x1f, 0x2e]);
@@ -290,7 +285,7 @@ mod tests {
             }
             expected.extend([0x1b, 0x4a, 1, 0x1f, 0x2b, 2, 1, 1, 0x0c]);
             assert_eq!(
-                &stream[SETUP.iter().map(|s| s.len()).sum::<usize>() + density.len()..],
+                &stream[SETUP.iter().map(|s| s.len()).sum::<usize>()..],
                 expected
             );
         }

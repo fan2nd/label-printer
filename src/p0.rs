@@ -130,7 +130,7 @@ impl Printer {
                 link: Link::Ble { p, out, rx },
             }),
             result => {
-                let _ = p.disconnect().await;
+                let _ = timeout(Duration::from_secs(3), p.disconnect()).await;
                 match result {
                     Ok(Err(e)) => Err(e),
                     Err(e) => Err(e.to_string()),
@@ -139,10 +139,19 @@ impl Printer {
             }
         }
     }
+    pub async fn disconnect(&self) -> Result<()> {
+        if let Link::Ble { p, .. } = &self.link {
+            timeout(Duration::from_secs(4), p.disconnect())
+                .await
+                .map_err(|_| "P0 蓝牙断开超时")?
+                .map_err(|_| "P0 蓝牙断开失败")?;
+        }
+        Ok(())
+    }
     pub async fn connected(&self) -> bool {
         match &self.link {
             Link::Hid(_) => true,
-            Link::Ble { p, .. } => p.is_connected().await.unwrap_or(false),
+            Link::Ble { p, .. } => crate::ble_connection::connection_state(p).await == Some(true),
         }
     }
 }

@@ -25,7 +25,7 @@ struct Candidate {
 impl Candidate {
     async fn open(self, devices: Devices) -> Result<()> {
         let usb = !matches!(self.port, Port::Ble(..));
-        let device = match self.port {
+        let mut device = match self.port {
             Port::Ble(a, p) => match self.model {
                 Model::P0 => Device::P0(crate::p0::Printer::ble(p, self.name.clone()).await?),
                 Model::P2 => {
@@ -56,7 +56,10 @@ impl Candidate {
             s.strip_prefix(&format!("{}_", self.model.name()))
                 .unwrap_or(s)
         });
-        db::register(&mut c, &self.key, usb, self.model, name, serial)?;
+        if let Err(e) = db::register(&mut c, &self.key, usb, self.model, name, serial) {
+            let _ = device.disconnect().await;
+            return Err(e);
+        }
         devices
             .lock()
             .unwrap()
@@ -150,9 +153,10 @@ async fn scan(
             let _ = c.execute("update endpoints set online=0 where key=?", [key]);
         }
     }
+    let paused = paused_keys(&c)?;
     let missing: Vec<_> = candidates
         .into_iter()
-        .filter(|c| !devices.lock().unwrap().contains_key(&c.key))
+        .filter(|c| !paused.contains(&c.key) && !devices.lock().unwrap().contains_key(&c.key))
         .collect();
     retries.retain(|key, _| known.contains(key));
     let attempts: Vec<_> = missing
@@ -170,7 +174,7 @@ async fn scan(
         .collect();
     for (key, _, _) in &attempts {
         c.execute(
-            "update discovered set state='connecting',reason='' where key=?",
+            "update discovered set state='connecting',reason='' where key=? and state<>'paused'",
             [key],
         )
         .map_err(err)?;
@@ -179,11 +183,11 @@ async fn scan(
         .iter()
         .filter(|key| devices.lock().unwrap().contains_key(*key))
     {
-        c.execute(
-            "update discovered set state='online',reason='' where key=? and state<>'online'",
-            [key],
-        )
-        .map_err(err)?;
+        let tx = c.unchecked_transaction().map_err(err)?;
+        if tx.execute("update discovered set state='online',reason='' where key=? and state not in ('online','paused')",[key]).map_err(err)?>0{
+            tx.execute("update endpoints set online=1 where key=? and machine in (select id from machines where paused=0)",[key]).map_err(err)?;
+        }
+        tx.commit().map_err(err)?;
     }
     for (key, result) in futures::future::join_all(
         attempts
@@ -194,10 +198,22 @@ async fn scan(
     {
         let (state, reason) = match &result {
             Ok(()) => ("online", ""),
-            Err(e) => ("failed", e.as_str()),
+            Err(e) => {
+                eprintln!("连接 {key}: {e}");
+                let why = if e.contains("超时") || e.contains("elapsed") {
+                    "连接超时，请检查电源后重试"
+                } else if e.contains("特征") || e.contains("服务") {
+                    "未找到打印服务，请重新连接"
+                } else if usb {
+                    "USB 连接失败，请检查数据线和设备占用"
+                } else {
+                    "蓝牙连接失败，请检查电源和设备占用"
+                };
+                ("failed", why)
+            }
         };
         c.execute(
-            "update discovered set state=?,reason=? where key=?",
+            "update discovered set state=?,reason=? where key=? and state='connecting'",
             rusqlite::params![state, reason, key],
         )
         .map_err(err)?;
@@ -274,115 +290,218 @@ pub(super) struct Scans {
     pub usb: std::rc::Rc<ScanLink>,
     pub ble: std::rc::Rc<ScanLink>,
 }
-// A GUI can be attached to a separately running headless owner.
+fn paused_keys(c: &rusqlite::Connection) -> Result<BTreeSet<String>> {
+    let mut q = c
+        .prepare("select key from discovered where state='paused'")
+        .map_err(err)?;
+    let keys = q
+        .query_map([], |r| r.get(0))
+        .map_err(err)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(err)?;
+    Ok(keys)
+}
+pub(super) async fn release_paused(devices: Devices) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let Ok(keys) = db::open().and_then(|c| paused_keys(&c)) else {
+            continue;
+        };
+        for key in keys {
+            let Some(handle) = devices.lock().unwrap().get(&key).cloned() else {
+                continue;
+            };
+            let Ok(mut device) = handle.try_lock() else {
+                continue;
+            };
+            devices.lock().unwrap().remove(&key);
+            if let Err(e) = device.disconnect().await {
+                eprintln!("断开 {key}: {e}");
+                if let Ok(c) = db::open() {
+                    let _=c.execute("update discovered set reason='未确认断开，请检查设备' where key=? and state='paused'",[key]);
+                }
+            }
+        }
+    }
+}
 async fn manual_request(usb: bool) {
     loop {
-        tokio::time::sleep(Duration::from_millis(350)).await;
-        if db::open()
-            .and_then(|c| {
-                c.query_row(
-                    "select exists(select 1 from discovered where usb=? and state='requested')",
-                    [usb],
-                    |r| r.get::<_, bool>(0),
-                )
-                .map_err(err)
-            })
-            .unwrap_or(false)
-        {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let requested = db::open().and_then(|c| {
+            c.query_row(
+                "select exists(select 1 from discovered where usb=?1 and state='requested'
+             union all select 1 from scan_requests where usb=?1 and state='requested')",
+                [usb],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(err)
+        });
+        if matches!(requested, Ok(true)) {
             return;
         }
     }
 }
-pub(super) async fn usb(devices: Devices, link: std::rc::Rc<ScanLink>) {
-    let mut retries = Retries::new();
-    loop {
-        let result = match tokio::task::spawn_blocking(usb_candidates).await {
-            Ok(Ok(items)) => scan(&devices, items, true, &mut retries).await,
-            _ => {
-                if let Ok(c) = db::open() {
-                    let _=c.execute("update discovered set state='failed',reason='USB 枚举失败，请检查连接后重试' where usb=1 and state='requested'",[]);
-                }
-                Err("USB 枚举失败".into())
-            }
-        };
-        *link.outcome.borrow_mut() = Some(result);
-        tokio::select! {_=link.wake.notified()=>retries.clear(),_=manual_request(true)=>{},_=tokio::time::sleep(Duration::from_secs(3))=>{}}
+async fn adapters() -> Result<Vec<Adapter>> {
+    let manager = Manager::new().await.map_err(|_| "蓝牙初始化失败")?;
+    let mut live = Vec::new();
+    for a in manager.adapters().await.map_err(|_| "读取蓝牙适配器失败")? {
+        if a.start_scan(ScanFilter::default()).await.is_ok() {
+            live.push(a)
+        }
+    }
+    if live.is_empty() {
+        return Err("无法启动蓝牙扫描，请检查系统蓝牙和权限".into());
+    }
+    Ok(live)
+}
+#[derive(Default)]
+struct BluetoothScan {
+    active: Vec<Adapter>,
+    // macOS can keep initialization pending while the user answers the permission dialog.
+    initializing: Option<futures::future::LocalBoxFuture<'static, Result<Vec<Adapter>>>>,
+}
+async fn ble_candidates(scanning: &mut BluetoothScan) -> Result<Vec<Candidate>> {
+    if scanning.active.is_empty() {
+        let result = scanning
+            .initializing
+            .get_or_insert_with(|| Box::pin(adapters()))
+            .await;
+        scanning.initializing = None;
+        scanning.active = result?;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    let mut items = BTreeMap::new();
+    for a in &scanning.active {
+        for p in a.peripherals().await.map_err(|_| "蓝牙扫描中断")? {
+            let Some(name) = p
+                .properties()
+                .await
+                .ok()
+                .flatten()
+                .and_then(|v| v.local_name)
+            else {
+                continue;
+            };
+            let model = if crate::p2::is_p2(&name) {
+                Model::P2
+            } else if crate::p0::matches(&name) {
+                Model::P0
+            } else {
+                continue;
+            };
+            let key = format!("ble:{}", p.id());
+            items.insert(
+                key.clone(),
+                Candidate {
+                    key,
+                    model,
+                    name,
+                    serial: None,
+                    port: Port::Ble(a.clone(), p),
+                },
+            );
+        }
+    }
+    Ok(items.into_values().collect())
+}
+async fn enumerate(usb: bool, scanning: &mut BluetoothScan) -> Result<Vec<Candidate>> {
+    if usb {
+        tokio::task::spawn_blocking(usb_candidates)
+            .await
+            .map_err(|_| "USB 枚举失败")?
+            .map_err(|_| "USB 枚举失败，请检查连接".into())
+    } else {
+        ble_candidates(scanning).await
     }
 }
-pub(super) async fn ble(devices: Devices, link: std::rc::Rc<ScanLink>) {
+fn end_scan(c: &rusqlite::Connection, usb: bool, error: Option<&str>) -> Result<()> {
+    let tx = c.unchecked_transaction().map_err(err)?;
+    if let Some(reason) = error {
+        tx.execute("update discovered set state='failed',reason=? where usb=? and state in ('requested','connecting')",rusqlite::params![reason,usb]).map_err(err)?;
+    }
+    tx.execute(
+        "insert into scan_requests(usb,state,reason) values(?1,'done',?2)
+         on conflict(usb) do update set state='done',reason=excluded.reason
+         where state='scanning' or (state='done' and reason<>excluded.reason)",
+        rusqlite::params![usb, error.unwrap_or_default()],
+    )
+    .map_err(err)?;
+    tx.commit().map_err(err)
+}
+pub(super) async fn discover(devices: Devices, link: std::rc::Rc<ScanLink>, usb: bool) {
+    use tokio::time::timeout;
     let mut retries = Retries::new();
-    'restart: loop {
-        if let Ok(manager) = Manager::new().await {
-            if let Ok(adapters) = manager.adapters().await {
-                let mut scanning = Vec::new();
-                for adapter in adapters {
-                    if adapter.start_scan(ScanFilter::default()).await.is_ok() {
-                        scanning.push(adapter);
-                    }
-                }
-                if !scanning.is_empty() {
-                    loop {
-                        tokio::select! {
-                            _=link.wake.notified()=>{
-                                retries.clear();
-                                for a in &scanning {let _=a.stop_scan().await;}
-                                continue 'restart;
-                            }
-                            _=manual_request(false)=>{},
-                            _=tokio::time::sleep(Duration::from_secs(4))=>{}
-                        }
-                        let mut items = Vec::new();
-                        let mut working = false;
-                        for a in &scanning {
-                            if let Ok(peripherals) = a.peripherals().await {
-                                working = true;
-                                for p in peripherals {
-                                    let Some(name) = p
-                                        .properties()
-                                        .await
-                                        .ok()
-                                        .flatten()
-                                        .and_then(|v| v.local_name)
-                                    else {
-                                        continue;
-                                    };
-                                    let model = if crate::p2::is_p2(&name) {
-                                        Model::P2
-                                    } else if crate::p0::matches(&name) {
-                                        Model::P0
-                                    } else {
-                                        continue;
-                                    };
-                                    items.push(Candidate {
-                                        key: format!("ble:{}", p.id()),
-                                        model,
-                                        name,
-                                        serial: None,
-                                        port: Port::Ble(a.clone(), p),
-                                    });
-                                }
-                            }
-                        }
-                        let failed = scan(&devices, items, false, &mut retries).await;
-                        *link.outcome.borrow_mut() = Some(failed);
-                        if !working {
-                            break;
-                        }
-                    }
-                }
+    let mut scanning = BluetoothScan::default();
+    loop {
+        if let Ok(c) = db::open() {
+            if c.execute(
+                "update scan_requests set state='scanning' where usb=? and state='requested'",
+                [usb],
+            )
+            .unwrap_or(0)
+                > 0
+            {
+                retries.clear()
             }
         }
-        if let Ok(c) = db::open() {
-            let _=c.execute("update discovered set state='failed',reason='蓝牙扫描未能启动或中断' where usb=0 and state='requested'",[]);
+        let result = match timeout(Duration::from_secs(8), enumerate(usb, &mut scanning)).await {
+            Ok(Ok(items)) => timeout(
+                Duration::from_secs(25),
+                scan(&devices, items, usb, &mut retries),
+            )
+            .await
+            .unwrap_or_else(|_| Err("连接超时，请重试".into())),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(if usb {
+                "USB 扫描超时"
+            } else {
+                "蓝牙扫描超时，请检查蓝牙开关和应用权限"
+            }
+            .into()),
+        };
+        if result.is_err() {
+            scanning.active.clear()
         }
-        *link.outcome.borrow_mut() = Some(Err("蓝牙扫描未能启动或中断".into()));
-        tokio::select! {_=link.wake.notified()=>retries.clear(),_=tokio::time::sleep(Duration::from_secs(5))=>{}}
+        if let Ok(c) = db::open() {
+            if let Err(e) = end_scan(&c, usb, result.as_ref().err().map(String::as_str)) {
+                eprintln!("扫描状态：{e}")
+            }
+        }
+        *link.outcome.borrow_mut() = Some(result);
+        tokio::select! {
+        _=link.wake.notified()=>retries.clear(),
+        _=manual_request(usb)=>{},
+        _=tokio::time::sleep(Duration::from_secs(if usb{3}else{4}))=>{}
+        }
     }
 }
 
 #[cfg(test)]
 mod manual_tests {
     use super::*;
+    #[test]
+    fn failed_scan_finishes_requests_without_overriding_cancellation() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        db::init(&c).unwrap();
+        c.execute_batch("insert into discovered(key,usb,name,state) values ('ble:a',0,'A','requested'),('ble:b',0,'B','connecting'),('hid:c',1,'C','requested');insert into scan_requests values(0,'scanning','')").unwrap();
+        db::connection(&c, "ble:b", false).unwrap();
+        end_scan(&c, false, Some("蓝牙扫描超时")).unwrap();
+        let state = |k: &str| {
+            c.query_row("select state from discovered where key=?", [k], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(state("ble:a"), "failed");
+        assert_eq!(state("ble:b"), "paused");
+        assert_eq!(state("hid:c"), "requested");
+        assert_eq!(
+            c.query_row("select state from scan_requests", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            "done"
+        );
+    }
     #[test]
     fn restarting_keeps_known_links_and_a_manual_retry_only_clears_its_own_delay() {
         let c = rusqlite::Connection::open_in_memory().unwrap();

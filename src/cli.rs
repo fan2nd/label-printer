@@ -20,7 +20,7 @@ impl ValueEnum for Model {
 }
 
 #[derive(Parser)]
-#[command(name = "label-printer", version, about = "标签排版、点阵预览和打印")]
+#[command(name = "LabelPrinter", version, about = "标签排版、点阵预览和打印")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -28,9 +28,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// 多设备 MQTT 打印中心
+    /// 多设备打印中心
     Service(crate::service::Args),
-    /// P2 打印质量校准
+    /// P2 打印质量测试
     Quality(crate::quality::command::QualityArgs),
     /// 列出内置耗材规格
     Media,
@@ -50,9 +50,7 @@ enum Command {
         model: Model,
         #[arg(value_enum)]
         transport: Transport,
-        /// P2 打印浓度（1～15，默认 1）
-        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=15))]
-        density: Option<u8>,
+
         #[command(flatten)]
         content: Content,
     },
@@ -186,15 +184,10 @@ pub fn run() -> Result<(), String> {
         Command::Print {
             model,
             transport,
-            density,
             content,
         } => {
             let (svg, media, area) = content.render(model)?;
-            if density.is_some() && model != Model::P2 {
-                return Err("--density 仅适用于 P2。".into());
-            }
             let page = model.rasterize_in_area(&svg, &media, area)?;
-            let level = density.unwrap_or(crate::p2::DEFAULT_DENSITY);
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -205,7 +198,7 @@ pub fn run() -> Result<(), String> {
                     let id=uuid::Uuid::new_v4();
                     let request:service::Request=serde_json::from_value(serde_json::json!({
                         "job_id":id,"model":model,"transport":if matches!(transport,Transport::Usb){"usb"}else{"ble"},
-                        "media":media.id,"area":area,"raster":page,"density":level
+                        "media":media.id,"area":area,"raster":page
                     })).map_err(|e| e.to_string())?;
                     db::submit(&mut db::open()?,&request)?;
                     println!("已入队 {id}");

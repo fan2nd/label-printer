@@ -1,18 +1,15 @@
-use super::*;
 use crate::{
+    core::Media,
     core::{Field, Kind},
     raster, symbol,
 };
 use std::fmt::Write;
+use uuid::Uuid;
 #[derive(PartialEq)]
 struct Tile {
     w: usize,
     h: usize,
     svg: String,
-}
-pub struct Sheet {
-    pub page: Vec<u8>,
-    pub preview: String,
 }
 #[derive(PartialEq)]
 pub struct Layout {
@@ -23,24 +20,25 @@ impl Layout {
     pub fn count(&self) -> usize {
         self.tiles.len()
     }
-    pub fn build(profile: &Profile) -> Result<Self, String> {
-        let m = &profile.media;
+    pub fn build(m: &Media) -> Result<Self, String> {
         m.validate()?;
         if !m.supports_p2() {
             return Err("请选择 P2 规格。".into());
         }
         let (feed, across) = m.canvas_size();
         let width = across.saturating_sub(8) as usize;
-        let height = feed.saturating_sub(24) as usize;
+        let height = feed.saturating_sub(22) as usize;
         let mut layout = Self {
             tiles: vec![],
             omitted: vec![],
         };
         let mut heights: Vec<Vec<usize>> = vec![];
-        for i in 0..ITEMS.len() {
-            let tile = tile(i, m.dpi, &profile.font, height)?;
+        for i in 0..12 {
+            let tile = tile(i, m.dpi, raster::LABEL_FONT, height)?;
             if tile.w > width || tile.h > height {
-                layout.omitted.push(i);
+                layout
+                    .omitted
+                    .push(*BAR_MM.get(i).ok_or("此规格放不下测试图案")? as usize);
                 continue;
             }
             let mut slot = None;
@@ -62,48 +60,37 @@ impl Layout {
                 (layout.tiles.len() - 1, 0, 0)
             });
             heights[sheet][x..x + tile.w].fill(y + tile.h);
-            layout.tiles[sheet].push((x + 4, y + 20, tile));
+            layout.tiles[sheet].push((x + 4, y + 18, tile));
         }
         if layout.count() == 0 {
             return Err("此纸张放不下样张项目，请更换规格。".into());
         }
         Ok(layout)
     }
-    pub fn render(&self, profile: &Profile, level: u8, index: usize) -> Result<Sheet, String> {
-        let (feed, across) = profile.media.canvas_size();
+    pub fn render(&self, m: &Media, index: usize) -> Result<Vec<u8>, String> {
         let tiles = self.tiles.get(index).ok_or("无此样张页")?;
-        let mut raw=format!("<path d='M5 12L10 3L15 12Z'/><text x='20' y='15' font-family='sans-serif' font-size='13'>D{level} · {}/{}</text>",index+1,self.count());
+        let mut raw=format!("<path d='M5 12L10 3L15 12Z'/><text x='20' y='15' font-family='sans-serif' font-size='13'>P2 · {}/{}</text>",index+1,self.count());
         for (x, y, tile) in tiles {
             write!(raw, "<g transform='translate({x} {y})'>{}</g>", tile.svg).unwrap();
         }
-        // Turn the physical portrait layout into the editor's along × across axes.
-        let svg=format!("<svg xmlns='http://www.w3.org/2000/svg' width='{feed}' height='{across}'><g transform='translate(0 {across}) rotate(-90)'>{raw}</g></svg>");
-        let page = raster::packed_p2(&svg, &profile.media)?;
-        let stride = across.div_ceil(8) as usize;
-        let offset = (384 - across as usize) / 2;
-        let mut preview_bits = vec![0xff; stride * feed as usize];
-        for (y, row) in page.chunks_exact(48).enumerate() {
-            for x in 0..across as usize {
-                let dot = offset + x;
-                if row[dot / 8] & (0x80 >> (dot % 8)) != 0 {
-                    preview_bits[y * stride + x / 8] &= !(0x80 >> (x % 8));
-                }
-            }
-        }
-        let preview = raster::grayscale_png(across, feed, png::BitDepth::One, &preview_bits)?;
-        Ok(Sheet { page, preview })
+        raster::sample_page(crate::stock::Model::P2, m, &raw)
     }
 }
+const BAR_MM: [u32; 5] = [1, 3, 6, 12, 20];
 fn tile(i: usize, dpi: u32, font: &str, height: usize) -> Result<Tile, String> {
     if i < 5 {
-        let mm = [1, 3, 6, 12, 20][i];
+        let mm = BAR_MM[i];
         let len = (f64::from(mm * dpi) / 25.4).round() as usize;
         // Keep a clean trailing zone beyond the common end of every bar.
-        let h = height
-            .min((20.0 * f64::from(dpi) / 25.4).round() as usize + 9)
+        let h = BAR_MM
+            .iter()
+            .map(|mm| crate::stock::dots_at(*mm as u16, dpi) as usize + 9)
+            .filter(|h| *h <= height)
+            .max()
+            .unwrap_or(0)
             .max(len + 9);
         let end = h - 8;
-        return Ok(Tile{w:38,h,svg:format!("<rect width='24' height='{len}' y='{}'/><text transform='translate(34 {}) rotate(-90)' font-family='sans-serif' font-size='10'>{mm}</text>",end-len,end)});
+        return Ok(Tile{w:39,h,svg:format!("<rect width='24' height='{len}' y='{}'/><text transform='translate(34 {}) rotate(-90)' font-family='sans-serif' font-size='10'>{mm}</text>",end-len,end)});
     }
     if i < 9 {
         let size = if i < 7 { 12 } else { 18 };
@@ -119,6 +106,15 @@ fn tile(i: usize, dpi: u32, font: &str, height: usize) -> Result<Tile, String> {
             h: (raster.height as usize + 2).max(size as usize + 5),
             svg: format!("<g transform='translate(1 1)'>{image}</g>"),
         });
+    }
+    if i == 11 {
+        let mut svg = String::new();
+        let mut pos = 3;
+        for n in 1..=4 {
+            write!(svg,"<rect x='3' y='{pos}' width='36' height='{n}'/><rect x='{}' y='3' width='{n}' height='24'/>",pos+40).unwrap();
+            pos += n + 4;
+        }
+        return Ok(Tile { w: 74, h: 32, svg });
     }
     let kind = if i == 9 { Kind::Qr } else { Kind::Barcode };
     let code = symbol::encode(kind, if i == 9 { "P2" } else { "4030" })?;
@@ -154,55 +150,42 @@ fn tile(i: usize, dpi: u32, font: &str, height: usize) -> Result<Tile, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(target_os = "macos")]
+    use crate::stock::Model;
     #[test]
-    fn changing_the_calibration_font_changes_the_preview_and_print_head_bytes() {
-        let media = crate::core::Media::for_model(crate::stock::Model::P2);
-        let mut profile = Profile::new(
-            "P2".into(),
-            media,
-            "测试纸".into(),
-            raster::LABEL_FONT.into(),
-        )
-        .unwrap();
-        let standard = Layout::build(&profile)
-            .unwrap()
-            .render(&profile, 1, 0)
-            .unwrap();
-        profile.font = "Menlo".into();
-        assert_eq!(raster::resolved_family(Some(&profile.font)), "Menlo");
-        let selected = Layout::build(&profile)
-            .unwrap()
-            .render(&profile, 1, 0)
-            .unwrap();
-        assert_ne!(selected.page, standard.page);
-        assert_ne!(selected.preview, standard.preview);
-    }
-
-    #[test]
-    fn cubic_density_cards_compare_normal_ink_to_one_dot_heavier_strokes() {
-        for regular in [5, 7] {
-            let sample = |i| {
-                let tile = tile(i, 203, raster::LABEL_FONT, 200).unwrap();
-                let svg = format!(
-                    "<svg xmlns='http://www.w3.org/2000/svg' width='{}' height='{}'>{}</svg>",
-                    tile.w, tile.h, tile.svg
-                );
-                (tile.w, tile.h, raster::ink_mask(&svg).unwrap())
-            };
-            let (w, h, normal) = sample(regular);
-            let (bw, bh, bold) = sample(regular + 1);
-            assert_eq!(h, bh);
-            assert!(normal.iter().any(|&dot| dot));
-            for y in 0..h {
-                let row = &normal[y * w..(y + 1) * w];
-                for x in 0..bw {
-                    let expected =
-                        row.get(x) == Some(&true) || (x > 0 && row.get(x - 1) == Some(&true));
-                    assert_eq!(bold[y * bw + x], expected);
+    fn stock_keeps_real_bar_lengths_and_all_detail_samples() {
+        for (_, m, _) in crate::core::builtin_media()
+            .iter()
+            .filter(|v| v.0 == Model::P2)
+        {
+            let plan = Layout::build(m).unwrap();
+            assert_eq!(plan.count(), 1);
+            assert_eq!(
+                plan.omitted,
+                if m.length_mm == 20 { vec![20] } else { vec![] }
+            );
+            for i in 0..plan.count() {
+                let page = plan.render(m, i).unwrap();
+                for (bar, mm) in BAR_MM
+                    .into_iter()
+                    .filter(|mm| !plan.omitted.contains(&(*mm as usize)))
+                    .enumerate()
+                {
+                    let bit = (384 - m.canvas_size().1 as usize) / 2 + 4 + bar * 39 + 12;
+                    let longest = page
+                        .chunks_exact(48)
+                        .take(plan.tiles[i][bar].2.h + 18)
+                        .map(|row| row[bit / 8] & (128 >> (bit % 8)) != 0)
+                        .scan(0, |len, black| {
+                            *len = if black { *len + 1 } else { 0 };
+                            Some(*len)
+                        })
+                        .max()
+                        .unwrap();
+                    assert_eq!(longest, crate::stock::dots_at(mm as u16, m.dpi));
                 }
+                assert_eq!(page.len(), 48 * m.canvas_size().0 as usize);
             }
+            assert!(plan.render(m, plan.count()).is_err());
         }
     }
 }

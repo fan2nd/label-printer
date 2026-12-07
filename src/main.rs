@@ -20,11 +20,15 @@ mod p2;
 mod picture;
 #[cfg(any(feature = "desktop", test))]
 mod print_job;
+#[cfg(feature = "desktop")]
+mod resident;
 
 #[cfg(feature = "desktop")]
 mod quality;
 mod raster;
 mod retired;
+#[cfg(feature = "desktop")]
+mod safety;
 #[cfg(feature = "desktop")]
 mod service;
 mod stock;
@@ -33,8 +37,6 @@ mod symbol;
 mod table;
 mod text_layout;
 mod thermal_font;
-#[cfg(feature = "desktop")]
-mod ui;
 mod workbook;
 
 #[cfg(feature = "desktop")]
@@ -42,7 +44,7 @@ fn main() {
     let cli = std::env::args_os().nth(1).is_some_and(|first| {
         !(cfg!(target_os = "macos") && first.to_string_lossy().starts_with("-psn_"))
     });
-    let data = storage::path("")
+    let _data = storage::path("")
         .and_then(|dir| {
             std::fs::create_dir_all(&dir)
                 .and_then(|_| tempfile::NamedTempFile::new_in(&dir))
@@ -78,21 +80,13 @@ fn main() {
         }
         return;
     }
-    use dioxus::desktop::{Config, LogicalSize, WindowBuilder};
-    dioxus::LaunchBuilder::desktop()
-        .with_cfg(
-            Config::new()
-                .with_data_directory(data.join("webview"))
-                .with_exits_when_last_window_closes(true)
-                .with_window(
-                    WindowBuilder::new()
-                        .with_title(env!("CARGO_PKG_NAME"))
-                        .with_maximized(true)
-                        .with_inner_size(LogicalSize::new(1240.0, 830.0))
-                        .with_min_inner_size(LogicalSize::new(520.0, 560.0)),
-                ),
-        )
-        .launch(ui::App);
+    if let Err(reason) = resident::run() {
+        rfd::MessageDialog::new()
+            .set_title("打印中心启动失败")
+            .set_description(reason)
+            .set_level(rfd::MessageLevel::Error)
+            .show();
+    }
 }
 #[cfg(not(feature = "desktop"))]
 fn main() {

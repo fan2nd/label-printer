@@ -37,6 +37,17 @@ where
                 .filter(|m| m.matches_stock(&j.request))
                 .collect::<Vec<_>>();
             if candidates.is_empty() {
+                let target = j
+                    .machine
+                    .clone()
+                    .or_else(|| j.request.device.map(|id| id.to_string()));
+                if machines
+                    .iter()
+                    .any(|m| m.paused && Some(&m.id) == target.as_ref())
+                {
+                    c.execute("update jobs set reason='设备已手动断开，请先连接' where id=? and reason<>'设备已手动断开，请先连接' and phase in ('ready','queued')",[&j.id]).map_err(err)?;
+                    continue;
+                }
                 let mut reasons = Vec::new();
                 let first = waiting.insert(j.id.clone());
                 for (t, scan) in [(Transport::Usb, &scans.usb), (Transport::Ble, &scans.ble)] {
@@ -122,8 +133,8 @@ where
                             .map_err(err)?;
                         let count = j.request.copies;
                         tx.execute(
-                            "insert into pages values(?,0,?,?,?)",
-                            params![j.id, p.pixels, p.level, p.preview],
+                            "insert into pages(job,n,pixels,preview) values(?,0,?,?)",
+                            params![j.id, p.pixels, p.preview],
                         )
                         .map_err(err)?;
                         tx.execute(
@@ -179,11 +190,11 @@ async fn send(
     device: std::sync::Arc<tokio::sync::Mutex<Device>>,
     key: &str,
 ) -> Result<()> {
-    let (bytes, level): (Vec<u8>, u8) = c
+    let bytes: Vec<u8> = c
         .query_row(
-            "select pixels,level from pages join jobs on jobs.id=pages.job where job=? and n=done % (select count(*) from pages where job=?1)",
+            "select pixels from pages join jobs on jobs.id=pages.job where job=? and n=done % (select count(*) from pages where job=?1)",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )
         .map_err(err)?;
     let mut printer = device.lock().await;
@@ -194,7 +205,7 @@ async fn send(
     if let Device::P0(p) = &mut *printer {
         print_p0(&c, id, p, &bytes, key).await?;
     } else {
-        match printer.print_page(&bytes, level).await {
+        match printer.print_page(&bytes).await {
             Ok(()) => finish_page(
                 &c,
                 id,
@@ -467,9 +478,10 @@ mod tests {
             );
             stations.push((id, sink));
         }
-        let r:Request=serde_json::from_value(serde_json::json!({
-            "job_id":Uuid::new_v4(),"model":"P2","media":stock.id,"material":"白","title":"REVIEWED","density":5
-        })).unwrap();
+        let r: Request = serde_json::from_value(serde_json::json!({
+            "job_id":Uuid::new_v4(),"model":"P2","media":stock.id,"material":"白","title":"REVIEWED"
+        }))
+        .unwrap();
         let id = r.job_id.to_string();
         c.execute(
             "insert into jobs(id,request,original,source) values(?1,?2,?2,'桌面')",
@@ -477,8 +489,8 @@ mod tests {
         )
         .unwrap();
         c.execute(
-            "insert into pages values(?,0,?,7,'')",
-            params![id, vec![0u8; 240 * 48]],
+            "insert into pages(job,n,pixels,preview) values(?,0,?,'')",
+            params![id, vec![7u8; 240 * 48]],
         )
         .unwrap();
         c.execute("update jobs set phase='ready',total=1,planned_media=?,planned_material='白' where id=?",params![stock.id.to_string(),id]).unwrap();
@@ -546,8 +558,8 @@ mod tests {
                 Arc::new(tokio::sync::Mutex::new(Device::Recorder(sink))),
             );
         }
-        for (material, level, copies) in [("白", 5, 1), ("银", 3, 3)] {
-            let r=serde_json::from_value(serde_json::json!({"job_id":Uuid::new_v4(),"media":stock.id,"material":material,"title":"AO3401A","raster":vec![0u8;240*48],"density":level,"copies":copies})).unwrap();
+        for (material, marker, copies) in [("白", 5, 1), ("银", 3, 3)] {
+            let r=serde_json::from_value(serde_json::json!({"job_id":Uuid::new_v4(),"media":stock.id,"material":material,"title":"AO3401A","raster":vec![marker as u8;240*48],"copies":copies})).unwrap();
             db::submit(&mut c, &r).unwrap();
         }
         let rt = tokio::runtime::Builder::new_current_thread()

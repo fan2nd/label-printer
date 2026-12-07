@@ -2,7 +2,7 @@ use crate::core::{Row, MAX_BATCH, MAX_VALUE};
 
 pub(crate) const MAX_COLUMNS: usize = 64;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Table {
     pub headers: Vec<String>,
     pub rows: Vec<Vec<String>>,

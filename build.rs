@@ -25,6 +25,24 @@ struct Label {
 }
 
 fn main() {
+    if env::var_os("CARGO_FEATURE_DESKTOP").is_some() {
+        for file in [
+            "src",
+            "package.json",
+            "pnpm-lock.yaml",
+            "index.html",
+            "vite.config.ts",
+            "tsconfig.json",
+        ] {
+            println!("cargo:rerun-if-changed=web/{file}");
+        }
+        let status = std::process::Command::new(if cfg!(windows) { "pnpm.cmd" } else { "pnpm" })
+            .args(["run", "build"])
+            .current_dir("web")
+            .status()
+            .expect("请安装 pnpm 并在 web 目录执行 pnpm install");
+        assert!(status.success(), "网页构建失败");
+    }
     println!("cargo:rerun-if-changed=assets/labels.yaml");
     println!("cargo:rerun-if-changed=src/stock.rs");
     let yaml = fs::read_to_string("assets/labels.yaml").expect("读取 assets/labels.yaml");

@@ -5,7 +5,6 @@ use crate::{
     stock::Model,
     storage,
 };
-use dioxus::prelude::*;
 
 #[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Margins(pub [f64; 4]); // left, right, top, bottom in the unrotated paper view
@@ -83,76 +82,12 @@ impl Ink {
         .map(|x| x.max(0))
     }
 }
-fn file(model: Model, id: uuid::Uuid) -> String {
+pub fn file(model: Model, id: uuid::Uuid) -> String {
     format!("safe-margins/{}/{id}.json", model.name())
 }
 pub fn load(model: Model, id: uuid::Uuid) -> Result<Margins, String> {
     storage::load(&file(model, id))
 }
-fn parse(values: &[String; 4]) -> Option<Margins> {
-    let mut mm = [0.; 4];
-    for (v, s) in mm.iter_mut().zip(values) {
-        *v = s
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite() && *v >= 0.)?;
-    }
-    Some(Margins(mm))
-}
-
-#[component]
-pub fn SafetyPicker(
-    saved: Margins,
-    model: Model,
-    stock: uuid::Uuid,
-    turns: u8,
-    on_preview: EventHandler<Option<Margins>>,
-    on_saved: EventHandler<()>,
-    on_error: EventHandler<String>,
-) -> Element {
-    let mut open = use_signal(|| false);
-    let mut values = use_signal(|| rotate(saved.0, turns).map(|v| v.to_string()));
-    use_drop(move || on_preview.call(None));
-    let parsed = parse(&values.read()).map(|v| Margins(rotate(v.0, 4 - turns)));
-    let shown = if open() {
-        parsed.unwrap_or(saved)
-    } else {
-        saved
-    };
-    let summary = if shown.0.iter().all(|v| *v == shown.0[0]) {
-        format!("四边 {} mm", shown.0[0])
-    } else {
-        "自定义".into()
-    };
-    rsx! {div{class:"layout-picker safety-picker",
-        button{r#type:"button","aria-expanded":open(),onclick:move |_|{
-            if open(){on_preview.call(None)}else{values.set(rotate(saved.0,turns).map(|v|v.to_string()));on_preview.call(Some(saved))}
-            open.toggle()
-        },"安全边界 · {summary}"}
-        if open(){section{class:"layout-popover",role:"group","aria-label":"安全边界（毫米）",
-            span{"安全边界（mm）"}
-            div{class:"safety-inputs",
-                for (i,caption) in ["左","右","上","下"].into_iter().enumerate(){
-                    label{"{caption}"
-                        input{r#type:"number",step:"any",min:"0",value:"{values.read()[i]}",oninput:move|e|{
-                            values.write()[i]=e.value();
-                            if let Some(v)=parse(&values.read()){on_preview.call(Some(Margins(rotate(v.0,4-turns))))}
-                        }}
-                    }
-                }
-            }
-            if parsed.is_none(){span{class:"error","请输入非负毫米数"}}
-            div{class:"actions",
-                button{onclick:move |_|{values.set([1.;4].map(|v|v.to_string()));on_preview.call(Some(Margins::default()))},"恢复默认"}
-                button{onclick:move |_|{on_preview.call(None);open.set(false)},"取消"}
-                button{class:"primary",disabled:parsed.is_none(),onclick:move |_|if let Some(v)=parsed{
-                    match storage::save(&file(model,stock),&v){Ok(())=>{on_saved.call(());on_preview.call(None);open.set(false)},Err(e)=>on_error.call(e)}
-                },"完成"}
-            }
-        }}
-    }}
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
