@@ -777,7 +777,12 @@ const draftName = computed(() =>
       >
       <template v-if="!center && t">
         <details ref="fileMenu" class="file-menu">
-          <summary>文件 <span>⌄</span></summary>
+          <summary>
+            文件
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="m3 5.5 5 5 5-5" />
+            </svg>
+          </summary>
           <div>
             <button
               v-for="op in [
@@ -948,7 +953,17 @@ const draftName = computed(() =>
       </nav>
       <main class="workspace" :data-pane="pane">
         <aside class="left">
-          <template v-if="tabLayer === '图层'">
+          <nav class="layer-tabs">
+            <button
+              v-for="name in ['图层', '数据源']"
+              :aria-pressed="tabLayer === name"
+              @click="tabLayer = name"
+            >
+              {{ name
+              }}<small v-if="name === '图层'"> {{ elements.length }}</small>
+            </button>
+          </nav>
+          <div class="layer-panel" v-show="tabLayer === '图层'">
             <h2>组件</h2>
             <div class="tools">
               <button
@@ -961,49 +976,39 @@ const draftName = computed(() =>
                 <svg viewBox="0 0 24 24"><path :d="path" /></svg>{{ label }}
               </button>
             </div>
-          </template>
-          <nav class="layer-tabs">
-            <button
-              v-for="name in ['图层', '数据源']"
-              :aria-pressed="tabLayer === name"
-              @click="tabLayer = name"
-            >
-              {{ name
-              }}<small v-if="name === '图层'"> {{ elements.length }}</small>
-            </button>
-          </nav>
-          <div class="layer-list" v-if="tabLayer === '图层'">
-            <p class="muted" v-if="!layers.length">点击或拖入组件</p>
-            <div
-              v-for="{ f, i } in layers"
-              :key="f.id"
-              class="layer"
-              :data-layer="i"
-              :class="{ selected: selection.includes(i) }"
-              draggable="true"
-              @dragstart="startReorder($event, i)"
-              @dragend="layerFrom = -1"
-              @dragover.prevent
-              @drop.prevent="dropLayer(i)"
-            >
-              <button :title="displayLayer(f)" @click="selectLayer(i, $event)">
-                <svg viewBox="0 0 24 24"><path :d="tools[f.kind][1]" /></svg>
-                {{ displayLayer(f) }}
-              </button>
-              <button
-                v-if="i < elements.length - 1"
-                aria-label="上移"
-                @click="reorder(i, i + 1)"
+            <div class="layer-list">
+              <p class="muted" v-if="!layers.length">点击或拖入组件</p>
+              <div
+                v-for="{ f, i } in layers"
+                :key="f.id"
+                class="layer"
+                :data-layer="i"
+                :class="{ selected: selection.includes(i) }"
+                draggable="true"
+                @dragstart="startReorder($event, i)"
+                @dragend="layerFrom = -1"
+                @dragover.prevent
+                @drop.prevent="dropLayer(i)"
               >
-                ↑
-              </button>
-              <button v-if="i > 0" aria-label="下移" @click="reorder(i, i - 1)">
-                ↓
-              </button>
-              <button aria-label="移除" @click="remove(i)">×</button>
+                <button :title="displayLayer(f)" @click="selectLayer(i, $event)">
+                  <svg viewBox="0 0 24 24"><path :d="tools[f.kind][1]" /></svg>
+                  {{ displayLayer(f) }}
+                </button>
+                <button
+                  v-if="i < elements.length - 1"
+                  aria-label="上移"
+                  @click="reorder(i, i + 1)"
+                >
+                  ↑
+                </button>
+                <button v-if="i > 0" aria-label="下移" @click="reorder(i, i - 1)">
+                  ↓
+                </button>
+                <button aria-label="移除" @click="remove(i)">×</button>
+              </div>
             </div>
           </div>
-          <div class="data-panel" v-else>
+          <div class="data-panel" v-show="tabLayer === '数据源'">
             <h2>批量数据</h2>
             <button @click="upload('data')">导入 Excel / CSV</button>
             <div v-if="rows.length > 1" class="row">

@@ -82,7 +82,8 @@ svg {
   width: 22px;
   height: 22px;
 }
-button svg {
+button svg,
+.file-menu summary svg {
   stroke: currentColor;
   fill: none;
   stroke-width: 1.65;
@@ -631,6 +632,10 @@ header .doc-title:is(:hover, :focus) {
   padding: 0 6px;
   border-radius: 6px;
 }
+.file-menu summary svg {
+  width: 14px;
+  height: 14px;
+}
 .file-menu summary::-webkit-details-marker {
   display: none;
 }
@@ -717,7 +722,22 @@ header .doc-title:is(:hover, :focus) {
   padding: 14px 16px;
 }
 .left {
+  overflow: hidden;
+}
+.layer-panel,
+.data-panel {
+  flex: 1;
+  min-height: 0;
   overflow: auto;
+}
+.layer-panel {
+  container: layers / size;
+  display: flex;
+  flex-direction: column;
+  gap: inherit;
+}
+.data-panel > * {
+  flex-shrink: 0;
 }
 .right {
   overflow: auto;
@@ -733,9 +753,8 @@ header .doc-title:is(:hover, :focus) {
   color: #1946bc;
 }
 .layer-tabs {
-  border-top: 1px solid #dfe5ed;
+  flex: none;
   border-bottom: 1px solid #dfe5ed;
-  padding-top: 4px;
 }
 .layer-tabs button {
   flex: 1;
@@ -748,9 +767,18 @@ header .doc-title:is(:hover, :focus) {
   margin-left: 4px;
 }
 .layer-list {
+  border-top: 1px solid #dfe5ed;
+  padding-top: 4px;
   flex: 1;
   overflow: auto;
   min-height: 48px;
+}
+/* Let the palette and layers scroll together when only a few rows would fit. */
+@container layers (max-height: 400px) {
+  .layer-list {
+    flex: none;
+    overflow: visible;
+  }
 }
 .layer-list p {
   text-align: center;
