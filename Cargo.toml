@@ -12,7 +12,7 @@ path = "src/main.rs"
 name = "LabelPrinter"
 identifier = "com.fan2nd.label-printer"
 icon = ["assets/label-printer.svg"]
-resources = ["assets/fonts/OFL.txt", "assets/fonts/FreeType-LICENSE.txt"]
+resources = ["assets/fonts/*.txt"]
 
 [package.metadata.bundle.osx]
 info_plist_exts = ["assets/bluetooth.plist.fragment"]
@@ -42,6 +42,7 @@ csv = "1.4"
 png = "0.17"
 base64 = "0.22"
 unicode-segmentation = "1"
+flate2 = "1"
 freetype-rs = { version = "0.38", features = ["bundled"] }
 qrcode = { version = "0.14", default-features = false }
 barcoders = "2.0"

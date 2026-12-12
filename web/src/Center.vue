@@ -23,8 +23,7 @@ const section = ref("设备"),
   msg = ref(""),
   preview = ref(""),
   other = ref(""),
-  sample = ref(""),
-  testJob = ref("");
+  rangeJob = ref("");
 const narrow = window.matchMedia("(max-width: 960px)");
 const compact = ref(narrow.matches),
   settings = ref(false),
@@ -163,7 +162,6 @@ function reset() {
   pos.value = 0;
   selected.value = "";
   msg.value = "";
-  sample.value = "";
 }
 function pick(v: Obj, open = true) {
   showDetail.value = open;
@@ -172,7 +170,6 @@ function pick(v: Obj, open = true) {
   edit.value = { ...v };
   index.value = 0;
   msg.value = "";
-  sample.value = "";
   other.value = "";
 }
 async function action(method: string, args: Obj = {}) {
@@ -210,42 +207,28 @@ watch([selected, index, section], async () => {
     if (n === revision) msg.value = "暂无打印点阵";
   }
 });
-const previewDialog = ref<HTMLDialogElement>(),
-  test = ref<Obj>(),
-  payload = ref<Obj>(),
+const rangeDialog = ref<HTMLDialogElement>(),
+  rangePreview = ref<{ image: string; payload: Obj }>(),
   running = ref(false);
-async function showTest(kind: string, page = 0) {
+async function showRange() {
   if (running.value || busy.value) return;
-  const m = machine.value!,
-    media = paper(m.media);
-  if (!media) throw Error("请先选择标签规格");
-  const p = {
+  const m = machine.value,
+    media = loaded.value;
+  if (!m || !media) throw Error("请先选择标签规格");
+  const request = {
     model: m.model,
     device: m.id,
-    template: {
-      id: uuid(),
-      media,
-      name: kind === "range" ? "边界标定" : "质量测试",
-      elements: [],
-    },
-    sample: kind,
-    index: page,
+    template: { id: uuid(), media, name: "边界标定", elements: [] },
+    sample: "range",
+    index: 0,
   };
   running.value = true;
-  const opening = !previewDialog.value?.open;
   try {
-    const data = await api("preview", p);
-    if (
-      machine.value?.id !== m.id ||
-      machine.value?.media !== media.id ||
-      (!opening && !previewDialog.value?.open)
-    )
-      return;
-    sample.value = kind;
-    testJob.value = "";
-    test.value = data;
-    payload.value = { ...p, preview_id: data.preview_id };
-    if (opening) previewDialog.value?.showModal();
+    const { image, preview_id } = await api("preview", request);
+    if (machine.value?.id !== m.id || machine.value?.media !== media.id) return;
+    rangeJob.value = "";
+    rangePreview.value = { image, payload: { ...request, preview_id } };
+    rangeDialog.value?.showModal();
   } finally {
     running.value = false;
   }
@@ -253,20 +236,20 @@ async function showTest(kind: string, page = 0) {
 watch(
   () => [machine.value?.id, machine.value?.media] as const,
   ([id, media]) => {
-    if (
-      payload.value &&
-      (payload.value.device !== id || payload.value.template.media.id !== media)
-    )
-      previewDialog.value?.close();
+    const payload = rangePreview.value?.payload;
+    if (payload && (payload.device !== id || payload.template.media.id !== media)) {
+      rangeDialog.value?.close();
+      rangePreview.value = undefined;
+    }
   },
 );
-async function printTest() {
-  if (!payload.value || running.value || busy.value) return;
-  testJob.value = "";
-  await submit(payload.value);
-  testJob.value = active.value;
+async function printRange() {
+  if (!rangePreview.value || running.value || busy.value) return;
+  rangeJob.value = "";
+  await submit(rangePreview.value.payload);
+  rangeJob.value = active.value;
 }
-const latest = computed(() => jobs.value.find((j) => j.id === testJob.value));
+const latest = computed(() => jobs.value.find((j) => j.id === rangeJob.value));
 async function changeStock(e: Event) {
   const select = e.target as HTMLSelectElement;
   const id = machine.value!.id;
@@ -434,27 +417,17 @@ function portStatus(usb: boolean) {
               v-if="(!settings || !compact) && loaded"
             >
               <h2>打印测试</h2>
-              <div class="test-buttons">
-                <button
-                  @click="showTest('range')"
-                  :disabled="running || !!saving"
-                >
-                  <svg viewBox="0 0 24 24" aria-hidden="true">
-                    <path
-                      d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5m8-7v8m-4-4h8"
-                    /></svg
-                  >边界标定
-                </button>
-                <button
-                  v-if="machine.model === 'P2'"
-                  @click="showTest('quality')"
-                  :disabled="running || !!saving"
-                >
-                  <svg viewBox="0 0 24 24" aria-hidden="true">
-                    <path d="M4 20v-5h3v5zm6 0V9h3v11zm6 0V4h3v16z" /></svg
-                  >质量测试
-                </button>
-              </div>
+              <button
+                class="range-button"
+                @click="showRange"
+                :disabled="running || !!saving"
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5m8-7v8m-4-4h8"
+                  /></svg
+                >边界标定
+              </button>
             </section>
             <section class="device-group">
               <button
@@ -584,50 +557,30 @@ function portStatus(usb: boolean) {
         </template>
         <span class="muted" v-if="!chosen">选择{{ section }}查看详情</span
         ><span v-if="msg || saving || running" role="status">{{
-          running ? "正在生成样张…" : saving ? "正在处理…" : msg
+          running ? "正在生成标定图…" : saving ? "正在处理…" : msg
         }}</span>
       </aside>
     </div>
-    <dialog ref="previewDialog" class="quality" aria-labelledby="test-title">
-      <template v-if="test && payload">
-        <h2 id="test-title">{{ payload.template.name }}</h2>
-        <div class="sample-stock">
-          {{ machine?.alias }} · {{ stockName(payload.template.media.id) }} ·
-          {{ payload.template.media.dpi }} dpi
+    <dialog ref="rangeDialog" class="range-dialog" aria-labelledby="range-title">
+      <template v-if="rangePreview">
+        <h2 id="range-title">{{ rangePreview.payload.template.name }}</h2>
+        <div class="range-stock">
+          {{ machine?.alias }} · {{ stockName(rangePreview.payload.template.media.id) }} ·
+          {{ rangePreview.payload.template.media.dpi }} dpi
         </div>
         <div class="job-image">
-          <img :src="test.image" :alt="payload.template.name" />
+          <img :src="rangePreview.image" alt="边界标定" />
         </div>
-        <small v-if="sample === 'range'"
-          >↑ 先出纸边 · 每阶 1 点，长刻度约 1 mm</small
-        >
-        <small v-else-if="test.omitted?.length"
-          >纸长不足，已略过 {{ test.omitted.join("、") }} mm 黑块</small
-        >
-        <div class="row" v-if="test.count > 1">
-          <button
-            :disabled="running || busy || payload.index === 0"
-            @click="showTest(sample, payload.index - 1)"
-          >
-            上一张
-          </button>
-          {{ payload.index + 1 }} / {{ test.count }}
-          <button
-            :disabled="running || busy || payload.index + 1 === test.count"
-            @click="showTest(sample, payload.index + 1)"
-          >
-            下一张
-          </button>
-        </div>
-        <span role="status" v-if="testJob">{{
+        <small>↑ 先出纸边 · 每阶 1 点，长刻度约 1 mm</small>
+        <span role="status" v-if="rangeJob">{{
           latest ? receipt(latest) : "已排队"
         }}</span>
         <footer>
-          <button @click="previewDialog?.close()">关闭</button>
+          <button @click="rangeDialog?.close()">关闭</button>
           <button
             class="primary"
             :disabled="running || busy"
-            @click="printTest"
+            @click="printRange"
           >
             {{ running ? "生成中…" : busy ? "提交中…" : "打印这张" }}
           </button>

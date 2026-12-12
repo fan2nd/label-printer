@@ -109,9 +109,14 @@ pub fn transform(field: &Field, mode: Gesture, dx: i32, dy: i32) -> Field {
             next.y = field.y.saturating_add(i64::from(dy));
         }
         Gesture::Resize if field.kind == Kind::Image || field.kind.is_shape() => {
-            next.w = adjust(field.w, dx, 1, width);
-            if field.kind != Kind::Line {
-                next.h = adjust(field.h, dy, 1, height);
+            let min = if field.diagonal.is_some() {
+                field.stroke_dots
+            } else {
+                1
+            };
+            next.w = adjust(field.w, dx, min, width);
+            if field.kind != Kind::Line || field.diagonal.is_some() {
+                next.h = adjust(field.h, dy, min, height);
             }
         }
         Gesture::Resize if field.kind != Kind::Text => {
@@ -154,6 +159,10 @@ mod tests {
     fn field(kind: Kind) -> Field {
         Field {
             detail_fields: Vec::new(),
+            diagonal: None,
+            auto_size: false,
+            auto_wrap: None,
+            center_anchor: false,
             breaks: Default::default(),
             rotation: 0,
             stroke_dots: 1,

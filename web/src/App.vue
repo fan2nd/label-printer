@@ -2,6 +2,8 @@
 import {
   ref,
   computed,
+  getCurrentInstance,
+  onUnmounted,
   onMounted,
   watch,
   onErrorCaptured,
@@ -29,16 +31,19 @@ import {
 } from "./api";
 import Center from "./Center.vue";
 import Canvas from "./Canvas.vue";
+import { useEditor } from "./editor";
+import { tools, actions, icons, iconField, binding, newField } from "./tools";
+import { place, paperArea } from "./geometry";
+import ElementPanel from "./ElementPanel.vue";
+import StockPanel from "./StockPanel.vue";
 useLive();
 const center = ref(false),
-  tab = ref("规格"),
   pane = ref("画布"),
   model = ref("P2"),
   device = ref("");
 const t = ref<Obj>(),
   turns = ref(0),
   margins = ref([1, 1, 1, 1]),
-  selected = ref(-1),
   page = ref(0),
   copies = ref(1),
   count = ref(1),
@@ -48,7 +53,7 @@ const rows = ref<Obj[]>([{}]),
   renderError = ref(""),
   pending = ref(false),
   focus = ref(false),
-  textInput = ref<HTMLInputElement>(),
+  panel = ref<InstanceType<typeof ElementPanel>>(),
   file = ref<HTMLInputElement>(),
   fileKind = ref(""),
   mapping = ref<Obj>(),
@@ -56,8 +61,7 @@ const rows = ref<Obj[]>([{}]),
   confirmDialog = ref<HTMLDialogElement>(),
   alertDialog = ref<HTMLDialogElement>(),
   all = ref(false),
-  transport = ref(""),
-  layerPage = ref(0);
+  transport = ref("");
 const devices = computed<Obj[]>(() =>
     state.value.machines.filter((m: Obj) => !m.ambiguous),
   ),
@@ -68,28 +72,184 @@ const devices = computed<Obj[]>(() =>
   stock = computed(() =>
     stocks.value.find((s) => s.media.id === t.value?.media.id),
   );
-const current = computed<Obj | undefined>(
-    () => t.value?.elements[selected.value],
-  ),
-  job = computed(() =>
+const registered = computed(
+  () => stocks.value.find((s) => s.media.id === machine.value?.media)?.media,
+);
+const stockMismatch = computed(
+  () => !!machine.value && registered.value?.id !== t.value?.media.id,
+);
+function dimensions(media: Obj) {
+  return media.width_mm + " × " + media.length_mm;
+}
+const job = computed(() =>
     state.value.jobs.find((j: Obj) => j.id === active.value),
   ),
   total = computed(() =>
     rows.value.length > 1 ? rows.value.length : count.value,
   );
-const tools: Obj = {
-  Text: ["文字", "M4 6V4H20V6M12 4V20M8 20H16"],
-  Image: ["图片", "M3 4H21V20H3ZM3 16L9 10L14 15L17 12L21 16M15 8H16"],
-  Qr: [
-    "二维码",
-    "M3 3H10V10H3ZM14 3H21V10H14ZM3 14H10V21H3ZM14 14H17V17H21V21H14Z",
-  ],
-  Barcode: ["条形码", "M3 4V20M6 4V20M10 4V20M12 4V20M16 4V20M21 4V20"],
-  Seq: ["序号", "M9 3L5 21M18 3L14 21M3 9H21M3 15H21"],
-  Line: ["直线", "M4 20L20 4"],
-  Rectangle: ["矩形", "M3 5H21V19H3Z"],
-  Ellipse: ["椭圆", "M3 12A9 7 0 1 0 21 12A9 7 0 1 0 3 12"],
-};
+const canvas = ref<InstanceType<typeof Canvas>>();
+const editor = useEditor(
+  t,
+  rows,
+  count,
+  seq,
+  page,
+  art,
+  turns,
+  margins,
+  center,
+  model,
+);
+const {
+  view,
+  area,
+  elements,
+  selection,
+  selected,
+  current,
+  row,
+  history,
+  select,
+  pick,
+  remove,
+  reorder,
+  change,
+  text,
+  addFields,
+  duplicate,
+} = editor;
+const { canUndo, canRedo, dirty, dataDirty, layoutDirty } = history;
+const guide = ref(true),
+  showArea = ref(true),
+  snap = ref(true);
+const openDialog = ref<HTMLDialogElement>(),
+  fileMenu = ref<HTMLDetailsElement>(),
+  extraDialog = ref<HTMLDialogElement>();
+const actionLabels = ["新建", "打开", "保存", "撤销", "重做", "复制", "删除"];
+const tabLayer = ref("图层"),
+  layerFrom = ref(-1);
+const saving = ref(false),
+  preparing = ref(false);
+
+watch(selected, async (i) => {
+  await nextTick();
+  document
+    .querySelector('[data-layer="' + i + '"]')
+    ?.scrollIntoView({ block: "nearest" });
+});
+function canReplace() {
+  return (
+    !dirty.value ||
+    window.confirm("当前布局或数据尚未保存，确定放弃更改并切换？")
+  );
+}
+function blank() {
+  if (!canReplace()) return;
+  t.value!.elements = [];
+  chooseStock(stock.value);
+  useTemplate({ template: t.value, values: {} });
+}
+function openTemplate(v: Obj) {
+  if (!canReplace()) return;
+  useTemplate(v);
+  openDialog.value?.close();
+  pane.value = "画布";
+}
+function fileAction(action: string) {
+  if (fileMenu.value) fileMenu.value.open = false;
+  switch (action) {
+    case "新建":
+      return blank();
+    case "打开":
+      return openDialog.value?.showModal();
+    case "保存":
+      return save();
+    case "撤销":
+      return history.restore();
+    case "重做":
+      return history.restore(true);
+    case "复制":
+      return duplicate();
+    case "删除":
+      return remove();
+    case "另存为":
+      return save(true);
+    case "导入模板":
+      return upload("template");
+    case "导出模板":
+      return exportTemplate();
+    case "导出点阵":
+      return exportImage();
+    case "删除模板":
+      return deleteTemplate();
+  }
+}
+function closeMenu(e: Event) {
+  if (fileMenu.value && !fileMenu.value.contains(e.target as Node))
+    fileMenu.value.open = false;
+}
+onMounted(() => document.addEventListener("pointerdown", closeMenu));
+onUnmounted(() => document.removeEventListener("pointerdown", closeMenu));
+function showData() {
+  tabLayer.value = "数据源";
+  pane.value = "组件";
+}
+function clearOutside() {
+  ensurePreview();
+  const outside = new Set(
+    art
+      .value!.items.filter((item: Obj) => item.outside)
+      .map((item: Obj) => item.field.id),
+  );
+  t.value!.elements = elements.value.filter((f) => !outside.has(f.id));
+  select([]);
+}
+function ensurePreview() {
+  if (pending.value || !art.value)
+    throw Error(renderError.value || "正在更新预览，请稍候");
+}
+function exportImage() {
+  ensurePreview();
+  download(art.value!.image, t.value!.name + ".png");
+}
+function displayLayer(f: Obj) {
+  const key = binding(f);
+  return (key ? row.value[key] : f.text) || tools[f.kind][0];
+}
+function setArea(value: Obj) {
+  // A fitted text block spanning the entire original print window follows the new one.
+  const old = paperArea(
+    t.value!.area ?? { kind: "full" },
+    view.value,
+    model.value,
+    t.value!.media.dpi,
+  );
+  const follow = elements.value.filter(
+    (f) =>
+      (f.auto_size || f.detail_fields?.length) &&
+      f.x === old[0] &&
+      f.y === old[1] &&
+      (f.rotation % 180 ? f.h : f.w) === old[2] &&
+      (f.rotation % 180 ? f.w : f.h) === old[3],
+  );
+  t.value!.area = value;
+  if (follow.length) {
+    const [x, y, w, h] = paperArea(
+      value,
+      view.value,
+      model.value,
+      t.value!.media.dpi,
+    );
+    if (w && h)
+      for (const f of follow)
+        Object.assign(f, {
+          x,
+          y,
+          w: f.rotation % 180 ? h : w,
+          h: f.rotation % 180 ? w : h,
+        });
+  }
+}
 const fields = computed<string[]>(() => art.value?.fields ?? []);
 const templates = computed<Obj[]>(() =>
   [
@@ -101,13 +261,6 @@ const templates = computed<Obj[]>(() =>
     ...(cat.value?.presets || []),
   ].filter((s) => s.template.media.id === t.value?.media.id),
 );
-const templateChoice = ref(""),
-  contentHints: Obj = {
-    Text: "输入文字",
-    Qr: "输入二维码内容",
-    Barcode: "ABC123",
-  };
-const currentItem = computed(() => art.value?.items?.[selected.value]);
 const viewMargins = computed(() => rotate(margins.value, turns.value));
 function rotate([l, r, a, b]: number[], n: number) {
   return [
@@ -138,7 +291,7 @@ watch(error, async (v) => {
     if (!alertDialog.value?.open) alertDialog.value?.showModal();
   }
 });
-import { getCurrentInstance } from "vue";
+
 getCurrentInstance()!.appContext.app.config.errorHandler = fail;
 onMounted(async () => {
   try {
@@ -160,11 +313,14 @@ function chooseStock(s: Obj | undefined) {
   };
   turns.value = s.turns;
   margins.value = [...s.margins];
-  templateChoice.value = "";
+
   art.value = undefined;
   page.value = 0;
-  selected.value = -1;
+  select([]);
+  history.reset(elements.value.length > 0 || dataDirty.value);
+  nextTick(() => canvas.value?.fitPage());
 }
+let manualTarget = false;
 function target(id: string) {
   device.value = id;
   transport.value = "";
@@ -175,27 +331,48 @@ function target(id: string) {
   if (s && s.media.id !== t.value?.media.id) chooseStock(s);
 }
 function autoTarget() {
-  if (!cat.value || device.value) return;
+  if (!cat.value || device.value || dirty.value || manualTarget) return;
   const list = devices.value.filter((m) => m.online);
   if (list.length === 1) target(list[0].id);
 }
 watch(devices, autoTarget);
 function offline() {
+  manualTarget = true;
   device.value = "";
   chooseStock(stocks.value[0]);
 }
-async function saveView() {
-  if (!stock.value) return;
-  await api("view", {
+const viewRevision = ref(0);
+let viewWrite = Promise.resolve();
+function saveView() {
+  const sheet = stock.value;
+  if (!sheet) return;
+  const update = {
     model: model.value,
-    media: t.value!.media.id,
-    turns: turns.value,
-    margins: margins.value,
-  });
-  Object.assign(stock.value, {
+    media: sheet.media.id,
     turns: turns.value,
     margins: [...margins.value],
+  };
+  // Preserve edit order even when the user rotates or switches paper during a save.
+  const write = viewWrite.then(async () => {
+    await api("view", update);
+    const changed = sheet.margins.some(
+      (m: number, i: number) => m !== update.margins[i],
+    );
+    Object.assign(sheet, { turns: update.turns, margins: update.margins });
+    if (stock.value === sheet && changed) viewRevision.value++;
   });
+  viewWrite = write.catch((err) => {
+    if (
+      stock.value === sheet &&
+      turns.value === update.turns &&
+      margins.value.every((m, i) => m === update.margins[i])
+    ) {
+      turns.value = sheet.turns;
+      margins.value = [...sheet.margins];
+    }
+    fail(err);
+  });
+  return viewWrite;
 }
 const layout = computed(() => ({
   template: t.value,
@@ -212,7 +389,7 @@ const layout = computed(() => ({
 }));
 let version = 0;
 watch(
-  layout,
+  [layout, viewRevision],
   (_, __, cleanup) => {
     if (!t.value) return;
     const n = ++version;
@@ -238,118 +415,157 @@ watch(
 watch(total, (n) => {
   if (page.value >= n) page.value = Math.max(0, n - 1);
 });
-function pick(i: number) {
-  selected.value = i;
-  tab.value = i < 0 ? "规格" : "属性";
-  if (i >= 0)
-    layerPage.value = Math.floor((t.value!.elements.length - 1 - i) / 4);
+const viewSize = computed(() => [area.value.sheet.w, area.value.sheet.h]);
+const extras = ref(""),
+  dropAt = ref<{ x: number; y: number }>(),
+  tableRows = ref(2),
+  tableColumns = ref(2);
+function finishInsert(list: Obj[]) {
+  addFields(list);
+  pane.value = "画布";
+  tabLayer.value = "图层";
+  extraDialog.value?.close();
 }
-function remove(i: number) {
-  t.value!.elements.splice(i, 1);
-  pick(-1);
-  layerPage.value = 0;
-}
-function shift(i: number, n: number) {
-  const list = t.value!.elements;
-  if (!list[i + n]) return;
-  list.splice(i + n, 0, ...list.splice(i, 1));
-  pick(i + n);
-}
-const size = computed(() => [
-  t.value?.media.printable_length_dots,
-  t.value?.media.printable_width_dots,
-]);
-const viewSize = computed(() =>
-  turns.value % 2 ? [...size.value].reverse() : size.value,
-);
-async function edit(field: Obj, params: Obj) {
-  return api("edit", {
-    size: size.value,
-    turns: turns.value,
-    field,
-    ...params,
-  });
-}
-async function add(kind: string, image?: Obj) {
-  if (kind === "Image" && !image) {
-    upload("image");
+function insert(kind: string, x?: number, y?: number) {
+  dropAt.value = x === undefined || y === undefined ? undefined : { x, y };
+  if (kind === "Image") return upload("image");
+  if (["Icon", "Date", "Table"].includes(kind)) {
+    extras.value = kind;
+    extraDialog.value?.showModal();
     return;
   }
-  if (t.value!.elements.length >= cat.value!.maxFields)
-    throw Error("已达到标签元素上限");
-  const [w, h] =
-    (
-      {
-        Text: [60, 16],
-        Seq: [48, 16],
-        Qr: [58, 58],
-        Barcode: [112, 36],
-        Line: [80, 2],
-        Rectangle: [80, 40],
-        Ellipse: [48, 48],
-      } as Obj
-    )[kind] ?? viewSize.value;
-  const text = kind === "Seq" ? "{seq}" : "";
-  const field = image ?? {
-    id: uuid(),
-    kind: kind === "Seq" ? "Text" : kind,
-    text,
-    x: 0,
-    y: 0,
-    w: Math.min(w, viewSize.value[0]),
-    h: Math.min(h, viewSize.value[1]),
-    rotation: 0,
-    stroke_dots: 1,
-    filled: false,
-    font_size: ["Seq", "Text"].includes(kind) ? 12 : undefined,
-    module_size: ["Qr", "Barcode"].includes(kind) ? 2 : undefined,
+  return add(kind);
+}
+function dragStart(e: DragEvent, kind: string) {
+  e.dataTransfer?.setData("text/plain", kind);
+}
+function drawLine() {
+  pane.value = "画布";
+  nextTick(() => canvas.value?.armLine());
+}
+async function add(kind: string, extra: Obj = {}) {
+  if (!tools[kind]) return;
+  const v = view.value,
+    region = area.value.effective;
+  const { x, y } = dropAt.value ?? {
+    x: region.x + region.w / 2,
+    y: region.y + region.h / 2,
   };
-  const created = await edit(field, {
-    action: "insert",
-    offset: 8 + 8 * (t.value!.elements.length % 6),
-    insets: viewMargins.value.map((v) => Math.round((v * 203) / 25.4)),
-  });
-  pick(t.value!.elements.push(created) - 1);
-  pane.value = contentHints[created.kind] ? "面板" : "画布";
+  const sizes: Record<string, number[]> = {
+    Text: [60, 16],
+    Seq: [48, 16],
+    Qr: [58, 58],
+    Barcode: [112, 36],
+    Line: [80, 1],
+    Rectangle: [80, 40],
+    Ellipse: [48, 48],
+    Image: [extra.w, extra.h],
+    Date: [88, 16],
+    Table: [128, 64],
+    Icon: [36, 36],
+  };
+  const [width, height] = sizes[kind],
+    factor = Math.min(1, region.w / width, region.h / height);
+  const w = Math.max(1, Math.floor(width * factor)),
+    h = Math.max(1, Math.floor(height * factor));
+  const left = Math.round(x - w / 2),
+    top = Math.round(y - h / 2);
+  if (kind === "Table") {
+    const r = tableRows.value,
+      c = tableColumns.value;
+    if (
+      !Number.isInteger(r) ||
+      !Number.isInteger(c) ||
+      r < 1 ||
+      c < 1 ||
+      r + c + 2 > cat.value!.maxFields - elements.value.length
+    )
+      throw Error(
+        "行列数须为正整数，每条表格线占一层，当前还可添加 " +
+          (cat.value!.maxFields - elements.value.length) +
+          " 层",
+      );
+    const list: Obj[] = [];
+    for (const horizontal of [true, false]) {
+      const n = horizontal ? r : c;
+      for (let i = 0; i <= n; i++) {
+        const box = {
+          x: left + (horizontal ? 0 : Math.round((i * (w - 1)) / n)),
+          y: top + (horizontal ? Math.round((i * (h - 1)) / n) : 0),
+          w: horizontal ? w : 1,
+          h: horizontal ? 1 : h,
+        };
+        list.push(place(newField("Line", box.w, box.h, turns.value), box, v));
+      }
+    }
+    finishInsert(list);
+    return;
+  }
+  const f = newField(kind, w, h, turns.value, { ...extra, w, h });
+  finishInsert([place(f, { x: left, y: top, w, h }, v)]);
+  const i = selected.value;
   await nextTick();
-  if (!text) textInput.value?.focus();
+  if (kind === "Text") canvas.value?.editText(i);
+  else if (kind === "Qr" || kind === "Barcode") {
+    if (window.matchMedia("(max-width: 760px)").matches) pane.value = "面板";
+    await nextTick();
+    panel.value?.focusContent();
+  }
 }
-async function align(i: number) {
-  const f = current.value!,
-    bounds = currentItem.value?.field ?? f;
-  const { x, y } = await edit(
-    { ...f, w: bounds.w, h: bounds.h },
-    { action: "align", horizontal: i < 3, edge: i % 3 },
+function stamp(withTime: boolean) {
+  const d = new Date(),
+    two = (n: number) => String(n).padStart(2, "0");
+  const date = [d.getFullYear(), two(d.getMonth() + 1), two(d.getDate())].join(
+    "-",
   );
-  Object.assign(f, { x, y });
-}
-async function resize(dx: number, dy: number) {
-  const f = current.value!,
-    bounds = currentItem.value?.field ?? f;
-  const next = await edit(
-    { ...f, w: bounds.w, h: bounds.h },
-    { action: "resize", dx, dy },
-  );
-  Object.assign(f, next);
+  return add("Date", {
+    text:
+      date +
+      (withTime ? " " + two(d.getHours()) + ":" + two(d.getMinutes()) : ""),
+  });
 }
 function useTemplate(v: Obj) {
   t.value = clone(v.template);
   rows.value = [clone(v.values)];
   page.value = 0;
   count.value = 1;
+  seq.value = { start: 1, step: 1, pad: 4 };
   pick(-1);
-  tab.value = "模板";
-  layerPage.value = 0;
-  templateChoice.value = v.template.id;
+  art.value = undefined;
+  history.reset();
+  notice.value = "";
+  nextTick(() => canvas.value?.fitPage());
 }
 async function save(copy = false) {
-  const list = await api("save", {
-    template: { ...t.value, id: copy ? uuid() : t.value!.id },
-  });
-  cat.value!.templates = list;
-  t.value = clone(list.at(-1));
-  templateChoice.value = t.value!.id;
-  notice.value = "模板已保存";
+  if (saving.value) return;
+  canvas.value?.finishText();
+  const draft = t.value!,
+    name = copy ? window.prompt("另存为", draft.name + " 副本") : draft.name;
+  if (name === null) return;
+  const before = history.template.value;
+  if (!name.trim()) throw Error("请填写模板名称");
+  saving.value = true;
+  try {
+    const list = await api("save", {
+      template: { ...draft, id: copy ? uuid() : draft.id, name },
+    });
+    cat.value!.templates = list;
+    if (t.value !== draft) return;
+    const saved = list.at(-1);
+    const state = JSON.parse(before);
+    if (t.value.name === state.name) t.value.name = saved.name;
+    t.value.id = saved.id;
+    state.name = saved.name;
+    state.id = saved.id;
+    history.markSaved(state);
+    notice.value = layoutDirty.value
+      ? "已保存上一版，当前修改尚未保存"
+      : dataDirty.value
+        ? "模板已保存，填写的数据仅本次使用"
+        : "模板已保存";
+  } finally {
+    saving.value = false;
+  }
 }
 async function exportTemplate() {
   const v = await api("export", { template: t.value });
@@ -385,7 +601,9 @@ async function imported() {
   if (fileKind.value === "template") {
     if (!stocks.value.some((s) => s.media.id === value.media.id))
       throw Error("请切换到模板对应机型");
+    if (!canReplace()) return;
     value.id = uuid();
+    for (const f of value.elements) f.id = uuid();
     chooseStock(stocks.value.find((s) => s.media.id === value.media.id));
     useTemplate({ template: value, values: {} });
     return;
@@ -412,9 +630,41 @@ async function applyMap() {
   notice.value = "已导入 " + rows.value.length + " 条";
 }
 async function send(batch: boolean, confirmed = false) {
+  if (busy.value || preparing.value) return;
+  canvas.value?.finishText();
+  const request = version,
+    target = device.value,
+    link = transport.value,
+    quantity = copies.value,
+    stockId = machine.value?.media;
+  preparing.value = true;
+  try {
+    if (pending.value)
+      await new Promise<void>((resolve) => {
+        const stop = watch(pending, (waiting) => {
+          if (!waiting) {
+            stop();
+            resolve();
+          }
+        });
+      });
+    if (center.value || (confirmed && !confirmDialog.value?.open)) return;
+    if (
+      request !== version ||
+      target !== device.value ||
+      link !== transport.value ||
+      quantity !== copies.value ||
+      stockId !== machine.value?.media
+    )
+      throw Error("内容或打印设置已变化，请核对后重新打印");
+    await sendReviewed(batch, confirmed);
+  } finally {
+    preparing.value = false;
+  }
+}
+async function sendReviewed(batch: boolean, confirmed: boolean) {
   if (!online.value) throw Error("打印中心已断开，恢复后再提交");
-  if (pending.value || !art.value)
-    throw Error(renderError.value || "正在更新预览，请稍候");
+  ensurePreview();
   if (!t.value!.elements.length) throw Error("请先添加标签内容");
   if (
     !Number.isInteger(total.value) ||
@@ -435,7 +685,7 @@ async function send(batch: boolean, confirmed = false) {
     copies: copies.value,
     device: m.id,
     transport: transport.value || null,
-    preview_id: art.value.preview_id,
+    preview_id: art.value!.preview_id,
     confirm_stock: confirmed,
     previous_stock: m.media,
   });
@@ -443,7 +693,13 @@ async function send(batch: boolean, confirmed = false) {
 }
 function wheel(e: WheelEvent) {
   const el = e.target as HTMLInputElement;
-  if (el.type !== "number" || el.disabled) return;
+  if (
+    el.type !== "number" ||
+    el.readOnly ||
+    el.disabled ||
+    el !== document.activeElement
+  )
+    return;
   e.preventDefault();
   if (e.deltaY < 0) el.stepUp();
   else el.stepDown();
@@ -451,90 +707,129 @@ function wheel(e: WheelEvent) {
   el.dispatchEvent(new Event("change", { bubbles: true }));
 }
 const layers = computed(() =>
-  [...(t.value?.elements ?? [])]
-    .map((f, i) => ({ f, i }))
-    .reverse()
-    .slice(layerPage.value * 4, layerPage.value * 4 + 4),
+  elements.value.map((f, i) => ({ f, i })).reverse(),
 );
 const warning = computed(() =>
   art.value?.items.some((i: Obj) => i.excess.some((v: number) => v > 0)),
 );
-const rotated = computed(
-  () => ((current.value?.rotation || 0) + 90 * turns.value) % 360,
-);
-const locationName = location.hostname;
-function setArea(kind: string) {
-  const [w, h] =
-    model.value === "P0"
-      ? [t.value!.media.length_mm, t.value!.media.width_mm]
-      : [t.value!.media.width_mm, t.value!.media.length_mm];
-  t.value!.area =
-    kind === "full"
-      ? { kind }
-      : kind === "rect"
-        ? { kind, x_mm: 0, y_mm: 0, width_mm: w, height_mm: h }
-        : { kind, edge: "left", mm: Math.min(18, w) };
-}
 async function deleteTemplate() {
   if (confirm("删除已保存的模板？")) {
     cat.value!.templates = await api("delete", { id: t.value!.id });
-    templateChoice.value = "";
   }
-}
-function duplicate() {
-  if (t.value!.elements.length >= cat.value!.maxFields)
-    throw Error("已达到标签元素上限");
-  const f = clone(current.value!);
-  f.id = uuid();
-  f.x += 6;
-  f.y += 6;
-  pick(t.value!.elements.push(f) - 1);
 }
 async function reload() {
   await load();
   chooseStock(stocks.value[0]);
   autoTarget();
 }
-const splitDialog = ref<HTMLDialogElement>(),
-  splitText = ref(""),
-  original = ref("");
-function showBreaks() {
-  const { value, points } = currentItem.value!.breaks;
-  original.value = value;
-  splitText.value = Array.from(value as string, (c, i) =>
-    points.includes(i) ? "\n" + c : c,
-  ).join("");
-  splitDialog.value?.showModal();
+function keyboard(e: KeyboardEvent) {
+  if (e.key === "Escape" && fileMenu.value?.open) fileMenu.value.open = false;
+  if (
+    e.isComposing ||
+    center.value ||
+    !t.value ||
+    document.querySelector("dialog[open]")
+  )
+    return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+    e.preventDefault();
+    save(e.shiftKey).catch(fail);
+  }
 }
-async function applyBreaks(remember: boolean) {
-  const parts = splitText.value.split("\n");
-  if (parts.some((v) => !v) || parts.join("") !== original.value)
-    throw Error("只在原文字符之间插入换行，不要更改内容或留空行");
-  let n = 0;
-  const points = parts.slice(0, -1).map((v) => (n += Array.from(v).length));
-  if (remember) await api("remember", { value: original.value, points });
-  current.value!.breaks = {
-    ...current.value!.breaks,
-    [original.value]: points,
-  };
-  splitDialog.value?.close();
+const feedback = computed(() =>
+  !online.value
+    ? "连接中断，正在重连"
+    : renderError.value ||
+      (busy.value
+        ? "正在提交…"
+        : preparing.value
+          ? "正在核对点阵…"
+          : job.value
+            ? receipt(job.value)
+            : notice.value),
+);
+function startReorder(e: DragEvent, i: number) {
+  layerFrom.value = i;
+  e.dataTransfer?.setData("application/x-layer", String(i));
 }
-const tabNames = ["规格", "模板", "数据", "属性"];
+function dropLayer(i: number) {
+  if (layerFrom.value >= 0) reorder(layerFrom.value, i);
+  layerFrom.value = -1;
+}
+function selectLayer(i: number, e: MouseEvent) {
+  pick(i, e.shiftKey);
+  pane.value = "画布";
+}
+const draftName = computed(() =>
+  cat.value?.templates.some((s: Obj) => s.id === t.value?.id),
+);
 </script>
 <template>
-  <div class="shell" @wheel="wheel">
+  <div
+    class="shell"
+    @wheel="wheel"
+    @keydown.capture="keyboard"
+    @focusout="history.endInput()"
+  >
     <header>
       <strong class="brand"
         ><img :src="'/printer.svg'" alt="" />LabelPrinter</strong
       >
-      <span class="host" :class="{ ok: online }">{{
-        online ? (center ? "中心已连接" : locationName) : "正在重连"
-      }}</span>
+      <template v-if="!center && t">
+        <details ref="fileMenu" class="file-menu">
+          <summary>文件 <span>⌄</span></summary>
+          <div>
+            <button
+              v-for="op in [
+                '新建',
+                '打开',
+                '保存',
+                '另存为',
+                '导入模板',
+                '导出模板',
+                '导出点阵',
+              ]"
+              @click="fileAction(op)"
+            >
+              {{ op }}
+            </button>
+            <button
+              v-if="draftName"
+              class="danger"
+              @click="fileAction('删除模板')"
+            >
+              删除模板
+            </button>
+          </div>
+        </details>
+        <button class="data-entry" @click="showData">数据源</button>
+        <input
+          class="doc-title"
+          aria-label="模板名称"
+          title="模板名称"
+          v-model="t.name"
+        />
+        <small
+          v-if="dirty"
+          class="unsaved"
+          title="保存模板只保存布局，填写的数据仅本次使用"
+          >{{ layoutDirty ? "未保存" : dataDirty ? "临时数据" : "" }}</small
+        >
+      </template>
+      <span
+        class="host"
+        :title="online ? '打印中心已连接' : '打印中心重连中'"
+        :class="{ ok: online }"
+        >{{ online ? (center ? "中心已连接" : "") : "重连中" }}</span
+      >
       <template v-if="!center && t">
         <select
           aria-label="打印机"
           :value="device"
-          @change="target(($event.target as HTMLSelectElement).value)"
+          @change="
+            manualTarget = true;
+            target(($event.target as HTMLSelectElement).value);
+          "
         >
           <option value="">选择打印机</option>
           <option v-for="m in devices" :key="m.id" :value="m.id">
@@ -550,12 +845,13 @@ const tabNames = ["规格", "模板", "数据", "属性"];
           <option>P2</option>
           <option>P0</option>
         </select>
-        <span class="paper-info">{{
-          machine
-            ? cat?.media.find((s: Obj) => s.media.id === machine?.media)?.media
-                .name || "待登记"
-            : "离线编辑"
-        }}</span>
+        <span class="paper-info" :class="{ warn: stockMismatch }">
+          <template v-if="!machine">离线编辑</template>
+          <template v-else-if="registered"
+            >登记 {{ dimensions(registered) }} mm</template
+          >
+          <template v-else>待登记</template>
+        </span>
         <label v-if="model === 'P0' && machine"
           >链路<select v-model="transport">
             <option value="">自动</option>
@@ -570,287 +866,144 @@ const tabNames = ["规格", "模板", "数据", "属性"];
     </header>
     <Center v-if="center && cat" />
     <template v-else-if="t && cat">
+      <div class="commandbar">
+        <div class="edit-actions">
+          <template v-for="(action, i) in actionLabels" :key="action">
+            <i v-if="i === 3 || i === 5"></i>
+            <button
+              :aria-label="action"
+              :title="action"
+              :disabled="
+                (i === 3 && !canUndo) ||
+                (i === 4 && !canRedo) ||
+                (i >= 5 && !current) ||
+                (i === 2 && saving)
+              "
+              @click="fileAction(action)"
+            >
+              <svg viewBox="0 0 24 24"><path :d="actions[action]" /></svg
+              ><span>{{ action }}</span>
+            </button>
+          </template>
+          <i></i>
+          <button
+            aria-label="吸附"
+            title="对齐吸附 · 按住 Option 暂停"
+            :aria-pressed="snap"
+            @click="snap = !snap"
+          >
+            <svg viewBox="0 0 24 24">
+              <path
+                d="M4 4v9a8 8 0 0 0 16 0V4h-5v9a3 3 0 0 1-6 0V4ZM4 8h5m6 0h5"
+              /></svg
+            ><span>吸附</span>
+          </button>
+        </div>
+        <div class="print-actions">
+          <template v-if="total > 1">
+            <button aria-label="上一张" :disabled="page === 0" @click="page--">
+              ‹
+            </button>
+            <span>{{ page + 1 }} / {{ total }}</span>
+            <button
+              aria-label="下一张"
+              :disabled="page + 1 >= total"
+              @click="page++"
+            >
+              ›
+            </button>
+          </template>
+          <label
+            >份数<input
+              type="number"
+              min="1"
+              :max="cat.limit"
+              v-model.number="copies"
+          /></label>
+          <button
+            class="primary"
+            :disabled="busy || preparing"
+            @click="send(false)"
+          >
+            <svg viewBox="0 0 24 24"><path :d="actions.打印" /></svg
+            >{{ total === 1 && copies === 1 ? "打印" : "打印这张" }}
+          </button>
+          <button
+            v-if="total !== 1 || copies !== 1"
+            :disabled="busy || preparing"
+            @click="send(true)"
+          >
+            打印全部 {{ total * copies }} 张
+          </button>
+        </div>
+      </div>
       <nav class="narrow">
         <button
           v-for="v in ['组件', '画布', '面板']"
           :aria-pressed="pane === v"
           @click="pane = v"
         >
-          {{ v }}
+          {{ v === "面板" ? "属性" : v }}
         </button>
       </nav>
       <main class="workspace" :data-pane="pane">
         <aside class="left">
-          <h2>插入组件</h2>
-          <div class="tools">
+          <template v-if="tabLayer === '图层'">
+            <h2>组件</h2>
+            <div class="tools">
+              <button
+                v-for="([label, path], key) in tools"
+                :key="key"
+                draggable="true"
+                @dragstart="dragStart($event, String(key))"
+                @click="insert(String(key))"
+              >
+                <svg viewBox="0 0 24 24"><path :d="path" /></svg>{{ label }}
+              </button>
+            </div>
+          </template>
+          <nav class="layer-tabs">
             <button
-              v-for="([label, path], key) in tools"
-              @click="add(String(key))"
+              v-for="name in ['图层', '数据源']"
+              :aria-pressed="tabLayer === name"
+              @click="tabLayer = name"
             >
-              <svg viewBox="0 0 24 24"><path :d="path" /></svg>{{ label }}
-            </button>
-          </div>
-          <div class="row">
-            <h2>图层</h2>
-            <small>{{ t.elements.length }} / {{ cat.maxFields }}</small>
-          </div>
-          <p v-if="!layers.length" class="muted">选择组件添加到标签</p>
-          <div
-            class="layer"
-            v-for="{ f, i } in layers"
-            :class="{ selected: i === selected }"
-            :key="f.id"
-          >
-            <button @click="pick(i)">
-              {{ tools[f.kind][0] }} {{ f.text }}
-            </button>
-            <button
-              aria-label="上移"
-              v-if="i < t.elements.length - 1"
-              @click="shift(i, 1)"
-            >
-              ↑</button
-            ><button aria-label="下移" v-if="i > 0" @click="shift(i, -1)">
-              ↓</button
-            ><button aria-label="移除" @click="remove(i)">×</button>
-          </div>
-          <div v-if="t.elements.length > 4" class="row">
-            <button @click="layerPage = Math.max(0, layerPage - 1)">
-              上一组</button
-            >{{ layerPage + 1 }} / {{ Math.ceil(t.elements.length / 4)
-            }}<button
-              @click="
-                layerPage = Math.min(
-                  Math.ceil(t.elements.length / 4) - 1,
-                  layerPage + 1,
-                )
-              "
-            >
-              下一组
-            </button>
-          </div>
-        </aside>
-        <section class="studio">
-          <div class="toolbar">
-            <h2>标签预览</h2>
-            <button aria-label="上一张" @click="page = Math.max(0, page - 1)">
-              ‹</button
-            ><span>{{ page + 1 }} / {{ total }}</span
-            ><button
-              aria-label="下一张"
-              @click="page = Math.min(total - 1, page + 1)"
-            >
-              ›
-            </button>
-            <label
-              >份数<input
-                type="number"
-                min="1"
-                :max="cat.limit"
-                v-model.number="copies"
-            /></label>
-            <button class="primary" :disabled="busy" @click="send(false)">
-              打印这张
-            </button>
-            <button :disabled="busy" @click="send(true)">
-              打印全部 {{ total * copies }} 张
-            </button>
-          </div>
-          <div
-            role="status"
-            class="feedback"
-            v-if="renderError || busy || notice || job || warning || !online"
-            :class="{ warn: warning || renderError || !online }"
-          >
-            {{
-              !online
-                ? "连接中断，正在重连"
-                : renderError ||
-                  (busy ? "正在提交…" : job ? receipt(job) : notice)
-            }}
-            <span v-if="warning">内容超出安全边界</span>
-            <button
-              v-if="job && ['ready', 'sending'].includes(job.phase)"
-              @click="api('stop', { id: job.id })"
-            >
-              停止后续打印
-            </button>
-            <button
-              v-if="job && ['held', 'uncertain'].includes(job.phase)"
-              @click="center = true"
-            >
-              查看任务
-            </button>
-          </div>
-          <Canvas
-            :art="art"
-            :template="t"
-            :turns="turns"
-            :selected="selected"
-            :margins="margins"
-            :focus="focus"
-            :guide="tab === '规格' || warning"
-            @pick="pick"
-            @remove="remove"
-            @move="(i, x, y) => Object.assign(t!.elements[i], { x, y })"
-            @resize="resize"
-          />
-          <div class="below">
-            <button
-              @click="
-                turns = (turns + 1) % 4;
-                saveView();
-              "
-            >
-              ↻ 旋转标签</button
-            ><span>出纸 {{ ["←", "↑", "→", "↓"][turns] }}</span
-            ><span>{{ viewSize.join(" × ") }} 点</span>
-            <button
-              v-if="art?.items.some((i: Obj) => i.outside)"
-              @click="
-                t.elements = t.elements.filter(
-                  (_: Obj, i: number) => !art?.items[i].outside,
-                );
-                pick(-1);
-              "
-            >
-              清除超范围元素
-            </button>
-            <button v-if="art" @click="download(art.image, t.name + '.png')">
-              导出
-            </button>
-          </div>
-        </section>
-        <aside class="right">
-          <nav>
-            <button
-              v-for="v in tabNames"
-              :aria-pressed="v === tab"
-              @click="tab = v"
-            >
-              {{ v }}
+              {{ name
+              }}<small v-if="name === '图层'"> {{ elements.length }}</small>
             </button>
           </nav>
-          <template v-if="tab === '规格'">
-            <h2>标签纸</h2>
-            <select
-              aria-label="纸型"
-              :value="t.media.id"
-              @change="
-                chooseStock(
-                  stocks.find(
-                    (s) =>
-                      s.media.id === ($event.target as HTMLSelectElement).value,
-                  ),
-                )
-              "
+          <div class="layer-list" v-if="tabLayer === '图层'">
+            <p class="muted" v-if="!layers.length">点击或拖入组件</p>
+            <div
+              v-for="{ f, i } in layers"
+              :key="f.id"
+              class="layer"
+              :data-layer="i"
+              :class="{ selected: selection.includes(i) }"
+              draggable="true"
+              @dragstart="startReorder($event, i)"
+              @dragend="layerFrom = -1"
+              @dragover.prevent
+              @drop.prevent="dropLayer(i)"
             >
-              <option v-for="s in stocks" :value="s.media.id">
-                {{ s.media.name }}
-              </option>
-            </select>
-            <div class="row muted">
-              <span>{{ t.media.width_mm }} × {{ t.media.length_mm }} mm</span
-              ><span>圆角 · {{ t.media.dpi }} dpi</span>
+              <button :title="displayLayer(f)" @click="selectLayer(i, $event)">
+                <svg viewBox="0 0 24 24"><path :d="tools[f.kind][1]" /></svg>
+                {{ displayLayer(f) }}
+              </button>
+              <button
+                v-if="i < elements.length - 1"
+                aria-label="上移"
+                @click="reorder(i, i + 1)"
+              >
+                ↑
+              </button>
+              <button v-if="i > 0" aria-label="下移" @click="reorder(i, i - 1)">
+                ↓
+              </button>
+              <button aria-label="移除" @click="remove(i)">×</button>
             </div>
-            <h2>安全边界 <small>mm</small></h2>
-            <div class="grid">
-              <label v-for="(label, i) in ['左', '右', '上', '下']"
-                >{{ label
-                }}<input
-                  type="number"
-                  min="0"
-                  step="0.1"
-                  :value="viewMargins[i]"
-                  @change="updateMargin(i, $event)"
-              /></label>
-            </div>
-            <small>越界仅提示，打印时保留内容</small>
-            <h2>打印范围 <small>mm</small></h2>
-            <select
-              aria-label="打印范围"
-              :value="t.area?.kind || 'full'"
-              @change="setArea(($event.target as HTMLSelectElement).value)"
-            >
-              <option value="full">整张</option>
-              <option value="rect">自定义矩形</option>
-              <option value="edge">靠边区域</option>
-            </select>
-            <div v-if="t.area?.kind === 'rect'" class="grid">
-              <label v-for="(k, i) in ['x_mm', 'y_mm', 'width_mm', 'height_mm']"
-                >{{ ["X", "Y", "宽", "高"][i]
-                }}<input
-                  type="number"
-                  min="0"
-                  step=".1"
-                  v-model.number="t.area[k]"
-              /></label>
-            </div>
-            <div v-if="t.area?.kind === 'edge'" class="grid">
-              <select aria-label="基准边" v-model="t.area.edge">
-                <option
-                  v-for="(name, k) in {
-                    left: '左',
-                    right: '右',
-                    top: '上',
-                    bottom: '下',
-                  }"
-                  :value="k"
-                >
-                  {{ name }}
-                </option></select
-              ><input
-                aria-label="范围毫米"
-                type="number"
-                step=".1"
-                v-model.number="t.area.mm"
-              />
-            </div>
-            <small v-if="t.area?.kind && t.area.kind !== 'full'"
-              >按默认阅读方向定位，仅打印范围内墨点</small
-            >
-          </template>
-          <template v-if="tab === '模板'">
-            <h2>当前纸型模板</h2>
-            <select
-              aria-label="模板"
-              v-model="templateChoice"
-              @change="
-                useTemplate(
-                  templates.find((s) => s.template.id === templateChoice)!,
-                )
-              "
-            >
-              <option value="" disabled>选择模板</option>
-              <option v-for="s in templates" :value="s.template.id">
-                {{ s.custom ? "我的 · " : "" }}{{ s.template.name }}
-              </option>
-            </select>
-            <label>名称<input v-model="t.name" /></label>
-            <div class="grid">
-              <button class="primary" @click="save()">保存</button
-              ><button @click="save(true)">另存为</button
-              ><button @click="upload('template')">导入</button
-              ><button @click="exportTemplate">导出</button>
-            </div>
-            <button
-              @click="
-                t.elements = [];
-                chooseStock(stock!);
-                useTemplate({ template: t, values: {} });
-              "
-            >
-              新建空白标签
-            </button>
-            <button
-              class="danger"
-              v-if="cat.templates.some((s: Obj) => s.id === t?.id)"
-              @click="deleteTemplate"
-            >
-              删除模板
-            </button>
-          </template>
-          <template v-if="tab === '数据'">
+          </div>
+          <div class="data-panel" v-else>
             <h2>批量数据</h2>
             <button @click="upload('data')">导入 Excel / CSV</button>
             <div v-if="rows.length > 1" class="row">
@@ -870,7 +1023,7 @@ const tabNames = ["规格", "模板", "数据", "属性"];
                 :max="cat.limit"
                 v-model.number="count"
             /></label>
-            <div class="grid">
+            <div class="sequence">
               <label
                 >起始<input type="number" v-model.number="seq.start" /></label
               ><label
@@ -889,134 +1042,172 @@ const tabNames = ["规格", "模板", "数据", "属性"];
                 >{{ k
                 }}<input v-model="rows[rows.length > 1 ? page : 0][k]" /></label
             ></template>
-          </template>
-          <template v-if="tab === '属性'">
-            <p v-if="!current">请在画布或图层中选择元素</p>
-            <template v-else>
-              <h2>{{ tools[current.kind][0] }}</h2>
-              <textarea
-                v-if="contentHints[current.kind]"
-                ref="textInput"
-                aria-label="内容"
-                v-model="current.text"
-                :placeholder="focus ? '' : contentHints[current.kind]"
-                @focus="focus = true"
-                @blur="focus = false"
-              />
-              <button v-if="currentItem?.breaks" @click="showBreaks">
-                调整料号断点</button
-              ><small v-if="currentItem?.error" class="warn">{{
-                currentItem.error
-              }}</small>
-              <template v-if="current.kind === 'Text'"
-                ><select aria-label="字体" v-model="current.font_family">
-                  <option :value="undefined">{{ cat.font }}（默认）</option>
-                  <option v-for="f in cat.fonts" :value="f">{{ f }}</option>
-                </select>
-                <label
-                  >字号 · 点<input
-                    type="number"
-                    min="1"
-                    max="384"
-                    v-model.number="current.font_size" /></label
-              ></template>
-              <div class="grid">
-                <label v-for="k in ['x', 'y']"
-                  >{{ k.toUpperCase()
-                  }}<input type="number" v-model.number="current[k]"
-                /></label>
-                <label v-if="['Qr', 'Barcode'].includes(current.kind)"
-                  >模块<input
-                    type="number"
-                    min="1"
-                    v-model.number="current.module_size"
-                /></label>
-                <label v-if="!['Qr', 'Barcode', 'Text'].includes(current.kind)"
-                  >宽<input type="number" min="1" v-model.number="current.w"
-                /></label>
-                <label v-if="!['Qr', 'Text'].includes(current.kind)"
-                  >高<input type="number" min="1" v-model.number="current.h"
-                /></label>
-              </div>
-              <template v-if="current.picture"
-                ><label
-                  >阈值<input
-                    type="number"
-                    min="0"
-                    max="255"
-                    v-model.number="current.picture.threshold"
-                /></label>
-                <div class="row">
-                  <label
-                    ><input
-                      type="checkbox"
-                      v-model="current.picture.dither"
-                    />抖动</label
-                  ><label
-                    ><input
-                      type="checkbox"
-                      v-model="current.picture.invert"
-                    />反色</label
-                  >
-                </div></template
-              >
-              <template v-if="['Rectangle', 'Ellipse'].includes(current.kind)"
-                ><label
-                  >线宽<input
-                    type="number"
-                    min="1"
-                    v-model.number="current.stroke_dots" /></label
-                ><label
-                  ><input type="checkbox" v-model="current.filled" />填充</label
-                ></template
-              >
-              <div class="align">
-                <button
-                  v-for="(label, i) in [
-                    '左对齐',
-                    '水平居中',
-                    '右对齐',
-                    '顶对齐',
-                    '垂直居中',
-                    '底对齐',
-                  ]"
-                  :aria-label="label"
-                  :title="label"
-                  @click="align(i)"
-                >
-                  <svg
-                    viewBox="0 0 24 24"
-                    :style="{ transform: i >= 3 ? 'rotate(90deg)' : '' }"
-                  >
-                    <path :d="'M' + [3, 12, 21][i % 3] + ' 3v18'" />
-                    <path
-                      :d="
-                        'M' +
-                        [6, 5, 4][i % 3] +
-                        ' 9h14M' +
-                        [6, 8, 10][i % 3] +
-                        ' 15h8'
-                      "
-                      stroke-width="3"
-                    />
-                  </svg>
-                </button>
-              </div>
-              <div class="row">
-                <button
-                  @click="current.rotation = (current.rotation + 90) % 360"
-                >
-                  ↻ {{ rotated }}°</button
-                ><button @click="duplicate">复制</button>
-              </div>
-            </template></template
-          >
+          </div>
         </aside>
-      </main></template
-    >
-    <div v-else class="loading">
+        <section class="studio">
+          <div
+            class="editor-notice"
+            role="status"
+            v-if="feedback || warning || art?.items.some((i: Obj) => i.outside)"
+          >
+            <span v-if="feedback" :class="{ warn: renderError || !online }">{{
+              feedback
+            }}</span>
+            <span v-if="warning" class="warn">内容超出安全边界</span>
+            <button
+              v-if="art?.items.some((i: Obj) => i.outside)"
+              :disabled="pending"
+              @click="clearOutside"
+            >
+              清除超范围元素
+            </button>
+            <button
+              v-if="job && ['ready', 'sending'].includes(job.phase)"
+              @click="api('stop', { id: job.id })"
+            >
+              停止后续打印
+            </button>
+            <button
+              v-if="job && ['held', 'uncertain'].includes(job.phase)"
+              @click="center = true"
+            >
+              查看任务
+            </button>
+            <button
+              v-if="job || notice"
+              aria-label="关闭反馈"
+              @click="
+                active = '';
+                notice = '';
+              "
+            >
+              ×
+            </button>
+          </div>
+          <Canvas
+            ref="canvas"
+            :template="t"
+            :art="art"
+            :turns="turns"
+            :selected="selected"
+            :selection="selection"
+            :areas="area"
+            :mismatch="stockMismatch"
+            :focus="focus"
+            :guide="guide"
+            :show-area="showArea"
+            :values="row"
+            :pending="pending"
+            :snap="snap"
+            @pick="pick"
+            @select="select"
+            @remove="remove"
+            @change="change"
+            @insert="insert"
+            @text="text"
+            @rotate="
+              turns = (turns + 1) % 4;
+              saveView();
+            "
+            @draw-line="finishInsert([$event])"
+          />
+        </section>
+        <aside class="right">
+          <StockPanel
+            v-if="!current"
+            :t="t"
+            :model="model"
+            :turns="turns"
+            :stocks="stocks"
+            :view-margins="viewMargins"
+            v-model:guide="guide"
+            v-model:show-area="showArea"
+            @stock="chooseStock"
+            @margin="updateMargin"
+            @area="setArea"
+          />
+          <ElementPanel
+            v-else
+            ref="panel"
+            :editor="editor"
+            :pending="pending"
+            :turns="turns"
+            v-model:focus="focus"
+            @draw-line="drawLine"
+          />
+        </aside></main
+    ></template>
+    <div class="loading" v-else>
       正在打开打印中心… <button @click="reload">重试</button>
     </div>
+    <dialog ref="openDialog" class="library">
+      <div class="row">
+        <h2>打开模板</h2>
+        <small>{{ t?.media.name }}</small>
+      </div>
+      <p v-if="!templates.length">该规格暂无模板，可导入模板文件。</p>
+      <div class="template-list">
+        <button
+          v-for="entry in templates"
+          :key="entry.template.id"
+          @click="openTemplate(entry)"
+        >
+          {{ entry.template.name }}
+          <small>{{ entry.custom ? "我的" : "预设" }}</small>
+        </button>
+      </div>
+      <footer>
+        <button
+          @click="
+            openDialog?.close();
+            upload('template');
+          "
+        >
+          导入模板</button
+        ><button @click="openDialog?.close()">取消</button>
+      </footer>
+    </dialog>
+    <dialog ref="extraDialog">
+      <h2>{{ tools[extras]?.[0] }}</h2>
+      <div class="icons" v-if="extras === 'Icon'">
+        <button
+          v-for="(path, label) in icons"
+          :aria-label="String(label)"
+          :title="String(label)"
+          @click="add('Icon', iconField(path))"
+        >
+          <svg viewBox="0 0 24 24"><path :d="path" /></svg>
+        </button>
+      </div>
+      <template v-if="extras === 'Date'">
+        <p>插入此刻的本地时间，打印时保持不变。</p>
+        <div class="row">
+          <button @click="stamp(false)">仅日期</button
+          ><button @click="stamp(true)">日期和时间</button>
+        </div>
+      </template>
+      <template v-if="extras === 'Table'"
+        ><div class="grid">
+          <label
+            >行数<input type="number" min="1" v-model.number="tableRows"
+          /></label>
+          <label
+            >列数<input type="number" min="1" v-model.number="tableColumns"
+          /></label>
+        </div>
+        <small>表格由可单独调整的线条组成，插入后整体选中。</small></template
+      >
+      <footer>
+        <button @click="extraDialog?.close()">取消</button
+        ><button
+          v-if="extras === 'Table'"
+          class="primary"
+          @click="add('Table')"
+        >
+          插入表格
+        </button>
+      </footer>
+    </dialog>
     <input hidden ref="file" type="file" @change="imported" />
     <dialog ref="mapDialog">
       <template v-if="mapping"
@@ -1077,21 +1268,15 @@ const tabNames = ["规格", "模板", "数据", "属性"];
       >
       <footer>
         <button @click="confirmDialog?.close()">取消</button
-        ><button class="primary" :disabled="busy" @click="send(all, true)">
+        ><button
+          class="primary"
+          :disabled="busy || preparing"
+          @click="send(all, true)"
+        >
           {{
             machine && machine.media !== t?.media.id ? "已换纸并打印" : "打印"
           }}
         </button>
-      </footer>
-    </dialog>
-    <dialog ref="splitDialog">
-      <h2>料号断点</h2>
-      <p>在允许断开的位置按回车，原始数据保持不变。</p>
-      <textarea autofocus aria-label="料号断点" v-model="splitText" />
-      <footer>
-        <button @click="splitDialog?.close()">取消</button
-        ><button @click="applyBreaks(true)">记住并应用</button
-        ><button class="primary" @click="applyBreaks(false)">应用</button>
       </footer>
     </dialog>
     <dialog ref="alertDialog" @close="error = ''">

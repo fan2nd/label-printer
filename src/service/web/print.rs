@@ -19,6 +19,14 @@ struct Layout {
 impl Layout {
     fn parse(p: &Value) -> Result<Self> {
         let mut v: Self = decode(p)?;
+        if let Some(sample) = v.sample.as_deref() {
+            if sample != "range" {
+                return Err("不支持此样张，仅支持边界标定".into());
+            }
+            if v.index != 0 {
+                return Err("边界标定仅一张".into());
+            }
+        }
         core::validate_template(&v.template)?;
         if !v.model.supports(&v.template.media) {
             return Err("设备不支持当前纸型".into());
@@ -35,47 +43,49 @@ impl Layout {
         let m = &self.template.media;
         let mut info =
             json!({"fields":core::variable_names(&self.template),"items":[],"warnings":[]});
-        let pixels = match self.sample.as_deref() {
-            Some("range") if i == 0 => raster::range_label(self.model, m)?,
-            Some("range") => return Err("边界标定仅一张".into()),
-            Some("quality") if self.model == Model::P2 => {
-                let layout = quality::sample::Layout::build(m)?;
-                info["count"] = json!(layout.count());
-                info["omitted"] = json!(layout.omitted);
-                layout.render(m, i)?
-            }
-            Some(_) => return Err("未知样张".into()),
-            None => {
-                let row = self.rows.get(i).ok_or("页码超出范围")?;
-                let seq = self.sequence.at(i)?;
-                let mut items = vec![];
-                let margins = safety::load(self.model, m.id)?.dots(m);
-                for (n, f) in self.template.elements.iter().enumerate() {
-                    let (mut bounds, svg, error) = match core::editor_art(f, row, &seq, n) {
-                        Ok((field, svg)) => (field, Some(svg), None),
-                        Err(e) if editing => (f.clone(), None, Some(e)),
-                        Err(e) => return Err(format!("第 {} 张，元素 {}，{e}", i + 1, n + 1)),
+        let pixels = if self.sample.is_some() {
+            raster::range_label(self.model, m)?
+        } else {
+            let row = self.rows.get(i).ok_or("页码超出范围")?;
+            let seq = self.sequence.at(i)?;
+            let mut items = vec![];
+            let margins = safety::load(self.model, m.id)?.dots(m);
+            for (n, f) in self.template.elements.iter().enumerate() {
+                let (mut bounds, svg, lines, error) = match core::Artwork::new(f, row, &seq, n) {
+                    Ok(art) => (art.bounds, Some(art.image), art.lines, None),
+                    Err(e) if editing => (f.clone(), None, Vec::new(), Some(e)),
+                    Err(e) => return Err(format!("第 {} 张，元素 {}，{e}", i + 1, n + 1)),
+                };
+                if editing {
+                    // Measure once per layer and reuse these exact dots for the
+                    // interactive overlay, warning distances and die-cut test.
+                    let mask = svg
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(raster::ink_mask)
+                        .transpose()?;
+                    let image = mask
+                        .as_deref()
+                        .map(|mask| raster::ink_preview(bounds.footprint(), mask))
+                        .transpose()?;
+                    let excess = mask
+                        .as_deref()
+                        .and_then(|mask| safety::Ink::measure(&bounds, mask))
+                        .map(|ink| ink.excess(&bounds, margins, m.canvas_size()))
+                        .unwrap_or_default();
+                    let outside = core::outside_mask(m, &bounds, mask.as_deref(), 0);
+                    bounds.picture = None;
+                    let breaks = if f.fitted_text() {
+                        core::materialize(&f.text,row,&seq).ok().filter(|v|!v.is_empty()&&!v.contains('\n')).map(|value|json!({"points":crate::breaks::allowed(&f.breaks,&value),"value":value}))
+                    } else {
+                        None
                     };
-                    if editing {
-                        let excess = svg
-                            .as_deref()
-                            .and_then(|svg| safety::Ink::measure(&bounds, svg))
-                            .map(|ink| ink.excess(&bounds, margins, m.canvas_size()))
-                            .unwrap_or_default();
-                        let outside = core::outside_media(m, &bounds, svg.as_deref(), 0);
-                        bounds.picture = None;
-                        let breaks = if !f.detail_fields.is_empty() {
-                            core::materialize(&f.text,row,&seq).ok().filter(|v|!v.is_empty()&&!v.contains('\n')).map(|value|json!({"points":crate::breaks::allowed(&f.breaks,&value),"value":value}))
-                        } else {
-                            None
-                        };
-                        info["items"].as_array_mut().unwrap().push(json!({"breaks":breaks,"field":bounds,"error":error,"excess":excess,"outside":outside}));
-                    }
-                    items.push((bounds, svg));
+                    info["items"].as_array_mut().unwrap().push(json!({"breaks":breaks,"field":bounds,"image":image,"lines":lines,"error":error,"excess":excess,"outside":outside}));
                 }
-                let svg = core::draft_svg(m, &items);
-                self.model.rasterize_in_area(&svg, m, self.template.area)?
+                items.push((bounds, svg));
             }
+            let svg = core::draft_svg(m, &items);
+            self.model.rasterize_in_area(&svg, m, self.template.area)?
         };
         let preview = raster::preview_png(&pixels, m, self.model.head_dots().unwrap())?;
         Ok((manual::Sheet { pixels, preview }, info))
@@ -141,18 +151,14 @@ pub fn submit(c: &mut Connection, p: Value) -> Result<Value> {
         decode(&p["copies"])?
     };
     if v.sample.is_some() && copies != 1 {
-        return Err("测试每次仅打印一张".into());
+        return Err("边界标定每次仅打印一张".into());
     }
     let scope = if batch {
         PrintScope::Batch
     } else {
         PrintScope::Current(v.index)
     };
-    let count = if v.sample.is_some() {
-        v.index.checked_add(1).ok_or("页码错误")?
-    } else {
-        v.rows.len()
-    };
+    let count = if v.sample.is_some() { 1 } else { v.rows.len() };
     if v.index >= count {
         return Err("页码超出范围".into());
     }
@@ -194,20 +200,87 @@ pub fn submit(c: &mut Connection, p: Value) -> Result<Value> {
 mod tests {
     use super::*;
     #[test]
-    fn sample_queue_retains_reviewed_dots_on_legacy_databases() {
+    fn isolated_rotated_layer_matches_the_submitted_bitmap_including_transparency() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let mut t = Template::example();
+        t.media = core::Media::for_model(Model::P2);
+        t.elements.truncate(1);
+        for r in [0, 90, 180, 270] {
+            let f = &mut t.elements[0];
+            f.rotation = r;
+            (f.x, f.y, f.w, f.h) = (70, 112, 60, 20);
+            f.text = "{型号}".into();
+            f.center_anchor = true;
+            f.font_size = Some(12);
+            let payload = json!({"model":"P2","template":t,"rows":[{"型号":"TLV75533PDBVR"}]});
+            let result = preview(&payload).unwrap();
+            let item = &result["items"][0];
+            let b: core::Field = decode(&item["field"]).unwrap();
+            let png = STANDARD
+                .decode(
+                    item["image"]
+                        .as_str()
+                        .unwrap()
+                        .strip_prefix("data:image/png;base64,")
+                        .unwrap(),
+                )
+                .unwrap();
+            let layer = image::load_from_memory(&png).unwrap().to_rgba8();
+            assert_eq!(layer.dimensions(), b.footprint());
+            let (sheet, _) = Layout::parse(&payload).unwrap().sheet(0, false).unwrap();
+            let across = t.media.canvas_size().1;
+            let mut printed = 0;
+            for (x, y, pixel) in layer.enumerate_pixels() {
+                let pin = (384 - across) / 2 + across - 1 - (b.y as u32 + y);
+                let byte = sheet.pixels[((b.x as u32 + x) * 48 + pin / 8) as usize];
+                let dot = byte & (128 >> (pin % 8)) != 0;
+                assert_eq!(pixel.0[3], if dot { 255 } else { 0 });
+                printed += u32::from(dot);
+            }
+            assert!(printed > 0);
+            assert_eq!(
+                printed,
+                sheet.pixels.iter().map(|b| b.count_ones()).sum::<u32>()
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_sample_never_becomes_a_blank_print_or_updates_stock() {
         let mut c = Connection::open_in_memory().unwrap();
         db::init(&c).unwrap();
-        c.execute("alter table pages add column level integer", [])
-            .unwrap();
         let device =
             db::register(&mut c, "ble:test", false, Model::P2, "P2", Some("sample")).unwrap();
         let mut t = Template::example();
         t.media = core::Media::for_model(Model::P2);
         t.elements.clear();
-        for sample in ["quality", "range"] {
-            let mut p = json!({"job_id":Uuid::new_v4(),"model":"P2","device":device,"template":t,"sample":sample,"confirm_stock":true,"previous_stock":null});
+        let p = json!({"job_id":Uuid::new_v4(),"model":"P2","device":device,"template":t,"sample":"quality","confirm_stock":true,"previous_stock":null});
+        let error = preview(&p).unwrap_err();
+        assert!(error.contains("仅支持边界标定"));
+        assert_eq!(submit(&mut c, p).unwrap_err(), error);
+        assert!(db::jobs(&c).unwrap().is_empty());
+        assert!(db::machines(&c).unwrap()[0].media.is_none());
+    }
+
+    #[test]
+    fn range_queue_retains_one_reviewed_page_on_legacy_databases() {
+        for model in [Model::P0, Model::P2] {
+            let mut c = Connection::open_in_memory().unwrap();
+            db::init(&c).unwrap();
+            c.execute("alter table pages add column level integer", [])
+                .unwrap();
+            let device =
+                db::register(&mut c, "ble:test", false, model, "test", Some("sample")).unwrap();
+            let mut t = Template::example();
+            t.media = core::Media::for_model(model);
+            t.elements.clear();
+            let mut p = json!({"job_id":Uuid::new_v4(),"model":model,"device":device,"template":t,"sample":"range","confirm_stock":true,"previous_stock":null});
             let view = preview(&p).unwrap();
             p["preview_id"] = view["preview_id"].clone();
+            p["index"] = json!(1);
+            assert!(preview(&p).is_err());
+            assert!(submit(&mut c, p.clone()).is_err());
+            p["index"] = json!(0);
             p["copies"] = json!(2);
             assert!(submit(&mut c, p.clone()).is_err());
             p["copies"] = json!(1);
@@ -218,16 +291,20 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 view["image"],
-                raster::head_preview(&bytes, &t.media, Model::P2).unwrap()
+                raster::head_preview(&bytes, &t.media, model).unwrap()
             );
             c.execute(
                 "update jobs set request=json_set(request,'$.density',1) where id=?",
                 [id],
             )
             .unwrap();
-            assert!(db::jobs(&c).unwrap().iter().any(|j| j.id == id));
+            let jobs = db::jobs(&c).unwrap();
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].id, id);
+            assert_eq!(jobs[0].total, 1);
         }
     }
+
     #[test]
     fn confirmed_stock_and_preview_are_bound_to_one_submission() {
         let mut c = Connection::open_in_memory().unwrap();

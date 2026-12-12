@@ -1,0 +1,28 @@
+LabelPrinter bitmap font sources
+
+Each .bdf.gz file contains a single unmodified upstream BDF, gzip
+compressed. Filenames use the source PIXEL_SIZE in printer dots.
+The original notices are also in the BDF headers.
+
+WenQuanYi Bitmap Song, 1.0 (Hero) RC1, 0.9.9.8
+Copyright (C) 2004-2010, WenQuanYi Project Board of Trustees and Qianqian Fang
+GPL v2 with font embedding exception. See WQY-LICENSE.txt and WQY-AUTHORS.txt.
+http://wenq.org/en/
+https://deb.debian.org/debian/pool/main/x/xfonts-wqy/xfonts-wqy_1.0.0~rc1.orig.tar.gz
+SHA-256 af655fedfb490aabbb8ce73602a08a6a847fafc78dc363ff3901aa6c3384ca5d
+
+wqy/12.bdf.gz    wqy-bitmapsong/wenquanyi_9pt.bdf
+wqy/13.bdf.gz    wqy-bitmapsong/wenquanyi_10pt.bdf
+wqy/14.bdf.gz    wqy-bitmapsong/wenquanyi_13px.bdf
+wqy/15.bdf.gz    wqy-bitmapsong/wenquanyi_11pt.bdf
+wqy/16.bdf.gz    wqy-bitmapsong/wenquanyi_12pt.bdf
+
+Terminus Font, 4.49, normal weight
+Copyright (C) 2020 Dimitar Toshkov Zhekov
+SIL Open Font License 1.1. See Terminus-OFL.txt.
+https://terminus-font.sourceforge.net/
+https://deb.debian.org/debian/pool/main/x/xfonts-terminus/xfonts-terminus_4.49.orig.tar.gz
+SHA-256 d844fa91cf89ef9703cd0441748993f62c14051307843022d1c5e15388a27cff
+
+terminus/<size>.bdf.gz    xfonts-terminus-4.49.orig/ter-u<size>n.bdf
+Sizes in dots: 12, 14, 16, 18, 20, 22, 24, 28, 32

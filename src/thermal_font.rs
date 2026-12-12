@@ -1,5 +1,8 @@
 //! Render label text on the printer's integer dot grid. Coordinates use a common baseline.
-use crate::raster::{fonts, uses_cubic, CUBIC_NATIVE_SIZE, LABEL_FONT};
+use crate::{
+    bitmap_font::{Bitmap, Family},
+    raster::{fonts, resolved_family, system_face, LABEL_FONT},
+};
 use freetype::{face::LoadFlag, Face, Library, RenderMode};
 use resvg::usvg::{self, fontdb};
 use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
@@ -12,12 +15,12 @@ pub(crate) struct TextRaster {
 }
 
 pub(crate) fn measure(text: &str, size: u32, family: Option<&str>) -> Result<(u32, u32), String> {
-    Ok(layout(text, size, family, fontdb::Weight::NORMAL)?.size())
+    Ok(layout(text, size, family)?.size())
 }
 
 /// Character boundaries in the tight ink box used by the break editor.
 pub(crate) fn carets(text: &str, size: u32, family: Option<&str>) -> Result<Vec<f64>, String> {
-    let line = layout(text, size, family, fontdb::Weight::NORMAL)?;
+    let line = layout(text, size, family)?;
     let width = f64::from(line.right - line.left);
     Ok(line
         .carets
@@ -27,37 +30,17 @@ pub(crate) fn carets(text: &str, size: u32, family: Option<&str>) -> Result<Vec<
 }
 
 pub(crate) fn shape(text: &str, size: u32, family: Option<&str>) -> Result<TextRaster, String> {
-    render(text, size, family, fontdb::Weight::NORMAL)
-}
-
-#[cfg(feature = "desktop")]
-pub(crate) fn bold_sample(text: &str, size: u32, family: &str) -> Result<TextRaster, String> {
-    render(text, size, Some(family), fontdb::Weight::BOLD)
-}
-
-fn render(
-    text: &str,
-    size: u32,
-    family: Option<&str>,
-    weight: fontdb::Weight,
-) -> Result<TextRaster, String> {
-    let line = layout(text, size, family, weight)?;
-    // Cubic 11 ships one weight. Only its calibration specimen extends ink by one head dot.
-    let extra_dot = u32::from(weight == fontdb::Weight::BOLD && uses_cubic(family));
+    let line = layout(text, size, family)?;
     let (width, height) = line.size();
-    let width = width + extra_dot;
     let stride = width.div_ceil(8) as usize;
     let mut ink = vec![0; stride * height as usize];
     for (glyph, x, y) in &line.glyphs {
-        let scale = line.scale;
         for &(start, end, row) in &glyph.runs {
-            let left = ((x + start - line.left) * scale) as usize;
-            let right = ((x + end - line.left) * scale) as usize;
-            let top = ((y + row - line.top) * scale) as usize;
-            for y in top..top + scale as usize {
-                for x in left..right + extra_dot as usize {
-                    ink[y * stride + x / 8] |= 0x80 >> (x % 8);
-                }
+            let left = (x + start - line.left) as usize;
+            let right = (x + end - line.left) as usize;
+            let y = (y + row - line.top) as usize;
+            for x in left..right {
+                ink[y * stride + x / 8] |= 0x80 >> (x % 8);
             }
         }
     }
@@ -99,25 +82,28 @@ impl Glyph {
             }
             Err(e) => return Err(ft_error(e)),
         };
-        let resize = f64::from(size) / f64::from(ppem);
-        let scaled = |value: i32| (f64::from(value) * resize).round() as i32;
         face.load_glyph(index, LoadFlag::TARGET_MONO | LoadFlag::COLOR)
             .map_err(ft_error)?;
         let slot = face.glyph();
         slot.render_glyph(RenderMode::Mono).map_err(ft_error)?;
-        let bitmap = slot.bitmap();
+        Ok(Self::from_bitmap(&Bitmap::capture(slot)?, size, ppem))
+    }
+
+    fn from_bitmap(bitmap: &Bitmap, size: u32, ppem: u32) -> Self {
+        let resize = f64::from(size) / f64::from(ppem);
+        let scaled = |value: i32| (f64::from(value) * resize).round() as i32;
         let mut runs = Vec::new();
         let (mut l, mut t, mut r, mut b) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
-        let pitch = bitmap.pitch();
-        let data = bitmap.buffer();
-        let mode = bitmap.pixel_mode().map_err(ft_error)?;
-        let width = scaled(bitmap.width());
-        let height = scaled(bitmap.rows());
+        let pitch = bitmap.pitch;
+        let data = &bitmap.data;
+        let mode = bitmap.mode;
+        let width = scaled(bitmap.width);
+        let height = scaled(bitmap.height);
         for y in 0..height {
             let sy = ((f64::from(y) + 0.5) / resize).floor() as i32;
-            let sy = sy.min(bitmap.rows() - 1);
+            let sy = sy.min(bitmap.height - 1);
             let sy = if pitch < 0 {
-                bitmap.rows() - 1 - sy
+                bitmap.height - 1 - sy
             } else {
                 sy
             };
@@ -125,7 +111,7 @@ impl Glyph {
             let ink = |x: i32| {
                 use freetype::bitmap::PixelMode;
                 let sx = (((f64::from(x) + 0.5) / resize).floor() as usize)
-                    .min(bitmap.width() as usize - 1);
+                    .min(bitmap.width as usize - 1);
                 match mode {
                     PixelMode::Mono => row[sx / 8] & (0x80 >> (sx % 8)) != 0,
                     PixelMode::Gray => row[sx] >= 128,
@@ -154,9 +140,9 @@ impl Glyph {
                 while x < width && ink(x) {
                     x += 1;
                 }
-                let start = scaled(slot.bitmap_left()) + start;
-                let end = scaled(slot.bitmap_left()) + x;
-                let row = y - scaled(slot.bitmap_top());
+                let start = scaled(bitmap.left) + start;
+                let end = scaled(bitmap.left) + x;
+                let row = y - scaled(bitmap.top);
                 runs.push((start, end, row));
                 l = l.min(start);
                 r = r.max(end);
@@ -164,11 +150,11 @@ impl Glyph {
                 b = row + 1;
             }
         }
-        Ok(Self {
-            advance: scaled((slot.advance().x / 64) as i32),
+        Self {
+            advance: scaled(bitmap.advance),
             bounds: (!runs.is_empty()).then_some((l, t, r, b)),
             runs,
-        })
+        }
     }
 }
 
@@ -179,11 +165,10 @@ struct Line {
     top: i32,
     right: i32,
     bottom: i32,
-    scale: i32,
 }
 
 impl Line {
-    fn new(scale: u32) -> Self {
+    fn new() -> Self {
         Self {
             glyphs: Vec::new(),
             carets: Vec::new(),
@@ -191,7 +176,6 @@ impl Line {
             top: i32::MAX,
             right: i32::MIN,
             bottom: i32::MIN,
-            scale: scale as i32,
         }
     }
 
@@ -207,35 +191,33 @@ impl Line {
 
     fn size(&self) -> (u32, u32) {
         (
-            ((self.right - self.left) * self.scale) as u32,
-            ((self.bottom - self.top) * self.scale) as u32,
+            (self.right - self.left) as u32,
+            (self.bottom - self.top) as u32,
         )
     }
+}
+
+#[derive(Hash, PartialEq, Eq)]
+enum GlyphKey {
+    Bitmap(Family, char, u32),
+    System(fontdb::ID, u32, u32),
 }
 
 struct Engine {
     library: Library,
     db: Arc<fontdb::Database>,
-    cubic: fontdb::ID,
     faces: HashMap<fontdb::ID, Face>,
-    fallback: HashMap<char, (fontdb::ID, u32)>,
-    glyphs: HashMap<(fontdb::ID, u32, u32), Rc<Glyph>>,
+    fallback: HashMap<char, fontdb::ID>,
+    glyphs: HashMap<GlyphKey, Rc<Glyph>>,
     cached_bytes: usize,
 }
 
 impl Engine {
     fn new() -> Result<Self, String> {
         let db = fonts();
-        let cubic = db
-            .query(&fontdb::Query {
-                families: &[fontdb::Family::Name(LABEL_FONT)],
-                ..Default::default()
-            })
-            .ok_or("找不到内置俐方体")?;
         Ok(Self {
             library: Library::init().map_err(ft_error)?,
             db,
-            cubic,
             faces: HashMap::new(),
             fallback: HashMap::new(),
             glyphs: HashMap::new(),
@@ -260,13 +242,9 @@ impl Engine {
         Ok(&self.faces[&id])
     }
 
-    fn glyph(&mut self, id: fontdb::ID, index: u32, size: u32) -> Result<Rc<Glyph>, String> {
-        let key = (id, index, size);
-        if let Some(g) = self.glyphs.get(&key) {
-            return Ok(g.clone());
-        }
-        let g = Rc::new(Glyph::load(self.face(id)?, index, size)?);
-        // Jobs and auto-fitting share this per-thread cache. Old jobs must not retain arbitrarily many glyphs.
+    fn cache(&mut self, key: GlyphKey, glyph: Glyph) -> Rc<Glyph> {
+        let g = Rc::new(glyph);
+        // Keep per-thread caches bounded when fitting many different records.
         const CACHE_BYTES: usize = 2 * 1024 * 1024;
         let bytes = std::mem::size_of::<Glyph>()
             + g.runs.capacity() * std::mem::size_of::<(i32, i32, i32)>();
@@ -276,112 +254,151 @@ impl Engine {
         }
         self.cached_bytes += bytes;
         self.glyphs.insert(key, g.clone());
-        Ok(g)
+        g
     }
 
-    fn cubic_glyph(&mut self, c: char) -> Result<(fontdb::ID, u32), String> {
-        let cubic = self.cubic;
-        if let Some(index) = self.face(cubic)?.get_char_index(c as usize) {
-            return Ok((cubic, index));
+    fn glyph(&mut self, id: fontdb::ID, index: u32, size: u32) -> Result<Rc<Glyph>, String> {
+        let key = GlyphKey::System(id, index, size);
+        if let Some(g) = self.glyphs.get(&key) {
+            return Ok(g.clone());
         }
-        if let Some(&hit) = self.fallback.get(&c) {
-            return Ok(hit);
-        }
-        let select = usvg::FontResolver::default_fallback_selector();
-        let id = select(c, &[cubic], &mut self.db).unwrap_or(cubic);
-        let index = self.face(id)?.get_char_index(c as usize).unwrap_or(0);
-        self.fallback.insert(c, (id, index));
-        Ok((id, index))
+        let g = Glyph::load(self.face(id)?, index, size)?;
+        Ok(self.cache(key, g))
     }
 
-    fn cubic_spans(&mut self, text: &str) -> Result<String, String> {
+    fn bitmap(&mut self, family: Family, c: char, size: u32) -> Result<Option<Rc<Glyph>>, String> {
+        let Some((family, bitmap, ppem)) = family.resolve(size, c)? else {
+            return Ok(None);
+        };
+        let key = GlyphKey::Bitmap(family, c, size);
+        if let Some(g) = self.glyphs.get(&key) {
+            return Ok(Some(g.clone()));
+        }
+        let glyph = Glyph::from_bitmap(bitmap, size, ppem);
+        Ok(Some(self.cache(key, glyph)))
+    }
+
+    fn fallback_face(&mut self, c: char) -> Result<fontdb::ID, String> {
+        if let Some(&id) = self.fallback.get(&c) {
+            return Ok(id);
+        }
+        let base = system_face(&self.db, "sans-serif")
+            .or_else(|| self.db.faces().next().map(|f| f.id))
+            .ok_or_else(|| format!("没有可用字体显示 {c}"))?;
+        let id = if self.face(base)?.get_char_index(c as usize).is_some() {
+            base
+        } else {
+            usvg::FontResolver::default_fallback_selector()(c, &[base], &mut self.db)
+                .unwrap_or(base)
+        };
+        self.fallback.insert(c, id);
+        Ok(id)
+    }
+
+    // Keep grapheme clusters together. A missing character changes just its own
+    // run, even if the substitute face also covers the surrounding characters.
+    fn layout(&mut self, text: &str, size: u32, name: &str, line: &mut Line) -> Result<(), String> {
         use unicode_segmentation::UnicodeSegmentation;
-        let mut spans: Vec<(fontdb::ID, String)> = Vec::new();
-        for cluster in text.graphemes(true) {
-            let mut font = self.cubic;
-            // Format controls affect the whole cluster but have no independent printing face.
-            for c in cluster.chars().filter(|c| !matches!(c, '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')) {
-                let (id, _) = self.cubic_glyph(c)?;
-                if id != self.cubic { font=id; break; }
+        let chosen = Family::named(name);
+        let manual = if name == LABEL_FONT || chosen.is_some() {
+            None
+        } else {
+            system_face(&self.db, name)
+        };
+        let mut pen = 0;
+        let mut span = None;
+        for (at, cluster) in text.grapheme_indices(true) {
+            let c = cluster.chars().next().unwrap();
+            let supported = if let Some(id) = manual {
+                let face = self.face(id)?;
+                cluster
+                    .chars()
+                    .all(|c| format_control(c) || face.get_char_index(c as usize).is_some())
+            } else {
+                false
+            };
+            let ink = if !supported && cluster.len() == c.len_utf8() {
+                let family = chosen.unwrap_or_else(|| Family::preferred(c));
+                self.bitmap(family, c, size)?
+            } else {
+                None
+            };
+            let system = if ink.is_some() {
+                None
+            } else if supported {
+                manual
+            } else {
+                Some(self.fallback_face(c)?)
+            };
+            if let Some((start, id)) = span {
+                if Some(id) == system {
+                    continue;
+                }
+                pen = self.shaped_run(&text[start..at], size, id, pen, line)?;
+                span = None;
             }
-            if spans.last().is_none_or(|(id, _)| *id != font) {
-                spans.push((font, String::new()));
+            if let Some(g) = ink {
+                line.carets.push(f64::from(pen));
+                let advance = g.advance;
+                line.place(g, pen, 0);
+                pen += advance;
+            } else if let Some(id) = system {
+                span = Some((at, id));
             }
-            spans.last_mut().unwrap().1.push_str(cluster);
         }
-        // Explicit, adjacent font spans keep complex shaping in the same text chunk.
-        // usvg's implicit fallback would otherwise replace the full line when one glyph is missing.
-        let mut xml = String::new();
-        for (id, run) in spans {
-            let face = self.db.face(id).ok_or("找不到补字字体")?;
-            let name = crate::core::xml_text(&format!("{:?}", face.families[0].0));
-            let run = crate::core::xml_text(&run);
-            xml.push_str(&format!("<tspan font-family='{name}'>{run}</tspan>"));
+        if let Some((start, id)) = span {
+            pen = self.shaped_run(&text[start..], size, id, pen, line)?
         }
-        Ok(xml)
-    }
-
-    // Cubic's label alphabet has independent glyphs and supplies its own proportional advances.
-    fn simple_line(&mut self, text: &str, size: u32, line: &mut Line) -> Result<(), String> {
-        let mut x = 0;
-        for c in text.chars() {
-            line.carets.push(f64::from(x));
-            let (face, index) = self.cubic_glyph(c)?;
-            let glyph = self.glyph(face, index, size)?;
-            let advance = glyph.advance;
-            line.place(glyph, x, 0);
-            x += advance;
-        }
-        line.carets.push(f64::from(x));
+        line.carets.push(f64::from(pen));
         Ok(())
     }
 
-    // Keep contextual shaping, marks, ligatures and bidi ordering from the document shaper.
-    fn shaped_line(
+    fn shaped_run(
         &mut self,
         text: &str,
         size: u32,
-        family: &str,
-        weight: fontdb::Weight,
+        id: fontdb::ID,
+        origin: i32,
         line: &mut Line,
-    ) -> Result<(), String> {
-        let explicit_spans = family == LABEL_FONT;
-        let text = if explicit_spans {
-            self.cubic_spans(text)?
-        } else {
-            crate::core::xml_text(text)
-        };
-        let family = if matches!(
-            family,
-            "sans-serif" | "serif" | "monospace" | "cursive" | "fantasy"
-        ) {
-            family.to_string()
-        } else {
-            crate::core::xml_text(&format!("{family:?}"))
-        };
-        let weight = weight.0;
-        let source = format!("<svg xmlns='http://www.w3.org/2000/svg' width='1' height='1'><text font-family='{family}, {LABEL_FONT}, sans-serif' font-size='{size}' font-weight='{weight}' xml:space='preserve'>{text}</text></svg>");
+    ) -> Result<i32, String> {
+        // A space can be the only supported cluster between two substitutions.
+        // The SVG shaper drops inkless runs, so keep their advances here.
+        if text.chars().all(char::is_whitespace) {
+            let mut pen = origin;
+            for c in text.chars() {
+                line.carets.push(f64::from(pen));
+                let index = self
+                    .face(id)?
+                    .get_char_index(c as usize)
+                    .unwrap_or_default();
+                pen += self.glyph(id, index, size)?.advance;
+            }
+            return Ok(pen);
+        }
+        let text = crate::core::xml_text(text);
+        let source = format!("<svg xmlns='http://www.w3.org/2000/svg' width='1' height='1'><text font-size='{size}' xml:space='preserve'>{text}</text></svg>");
         let mut opts = usvg::Options {
             fontdb: self.db.clone(),
             ..Default::default()
         };
-        if explicit_spans {
-            opts.font_resolver.select_fallback = Box::new(|_, _, _| None);
-        }
+        // The font has already been matched by ID. Passing display names through
+        // CSS would lose names containing punctuation or standalone numbers.
+        opts.font_resolver.select_font = Box::new(move |_, _| Some(id));
+        opts.font_resolver.select_fallback = Box::new(|_, _, _| None);
         let tree = usvg::Tree::from_str(&source, &opts).map_err(|_| "文字排版失败。")?;
         let Some(usvg::Node::Text(shaped)) = tree.root().children().first() else {
             return Err("文字没有可显示字形".into());
         };
         let mut anchors = Vec::new();
         let mut count = 0;
-        let mut end = 0;
+        let mut end = origin;
         for g in shaped
             .layouted()
             .iter()
             .flat_map(|span| &span.positioned_glyphs)
         {
             let pos = g.transform();
-            let (x, y) = (pos.tx.round() as i32, pos.ty.round() as i32);
+            let (x, y) = (origin + pos.tx.round() as i32, pos.ty.round() as i32);
             let glyph = self.glyph(g.font, u32::from(g.id.0), size)?;
             if !g.text.is_empty() {
                 anchors.push((count, x));
@@ -398,17 +415,11 @@ impl Engine {
                     .push(f64::from(x) + f64::from(y - x) * (index - a) as f64 / (b - a) as f64);
             }
         }
-        line.carets.push(f64::from(end));
-        Ok(())
+        Ok(end)
     }
 }
 
-fn layout(
-    text: &str,
-    size: u32,
-    family: Option<&str>,
-    weight: fontdb::Weight,
-) -> Result<Line, String> {
+fn layout(text: &str, size: u32, family: Option<&str>) -> Result<Line, String> {
     if text
         .chars()
         .any(|c| c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}'))
@@ -418,14 +429,7 @@ fn layout(
     if size == 0 {
         return Err("字号须大于零".into());
     }
-    let cubic = uses_cubic(family);
-    let scale = if cubic && size % CUBIC_NATIVE_SIZE == 0 {
-        size / CUBIC_NATIVE_SIZE
-    } else {
-        1
-    };
-    let target = size / scale;
-    let mut line = Line::new(scale);
+    let mut line = Line::new();
     thread_local! {
         static ENGINE: RefCell<Option<Engine>> = const { RefCell::new(None) };
     }
@@ -433,17 +437,9 @@ fn layout(
         if slot.is_none() {
             *slot = Some(Engine::new()?);
         }
-        let engine = slot.as_mut().unwrap();
-        if cubic && text.chars().all(independent_glyph) {
-            engine.simple_line(text, target, &mut line)
-        } else {
-            let name = if cubic {
-                LABEL_FONT
-            } else {
-                family.unwrap_or(LABEL_FONT)
-            };
-            engine.shaped_line(text, target, name, weight, &mut line)
-        }
+        slot.as_mut()
+            .unwrap()
+            .layout(text, size, resolved_family(family), &mut line)
     })?;
     if line.glyphs.is_empty() {
         if text.trim().is_empty() {
@@ -465,15 +461,8 @@ fn layout(
     Ok(line)
 }
 
-// Western label text and standalone CJK characters use Cubic's integral hinted advances.
-// Combining marks, joiners, and scripts needing contextual shaping use the full shaper.
-fn independent_glyph(c: char) -> bool {
-    c.is_ascii()
-        || matches!(c,
-        '\u{00a0}'..='\u{02af}' | '\u{0370}'..='\u{03ff}' |
-        '\u{2100}'..='\u{27bf}' | '\u{3000}'..='\u{3098}' |
-        '\u{309b}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' |
-        '\u{ff01}'..='\u{ff60}')
+fn format_control(c: char) -> bool {
+    matches!(c, '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
 #[cfg(test)]
@@ -486,9 +475,73 @@ mod tests {
     }
 
     #[test]
+    fn mixed_line_uses_the_chosen_strikes_and_one_baseline() {
+        use crate::bitmap_font::{TERMINUS_NAME, WQY_NAME};
+        let text = "稳压，A08Ωμ±°";
+        for size in [12, 14, 16, 24, 28, 32] {
+            let mixed = layout(text, size, None).unwrap();
+            assert_eq!(mixed.glyphs.len(), text.chars().count());
+            for ((g, _, y), c) in mixed.glyphs.iter().zip(text.chars()) {
+                let family = if "稳压，".contains(c) {
+                    WQY_NAME
+                } else {
+                    TERMINUS_NAME
+                };
+                let single = layout(&c.to_string(), size, Some(family)).unwrap();
+                assert!(Rc::ptr_eq(g, &single.glyphs[0].0), "{c} at {size}");
+                assert_eq!(*y, 0);
+            }
+        }
+        let a = shape("0O1Il", 16, Some(TERMINUS_NAME)).unwrap();
+        let b = shape("0O1Il", 16, Some(WQY_NAME)).unwrap();
+        assert_ne!(a.ink, b.ink);
+        let han = shape("稳压芯片", 16, Some(TERMINUS_NAME)).unwrap();
+        assert_eq!(han.ink, shape("稳压芯片", 16, Some(WQY_NAME)).unwrap().ink);
+        assert_eq!(Family::Terminus.resolve(24, 'A').unwrap().unwrap().2, 24);
+        assert_eq!(Family::Wqy.resolve(24, '稳').unwrap().unwrap().2, 12);
+    }
+
+    #[test]
+    fn missing_han_does_not_replace_manual_latin_runs() {
+        let mut engine = Engine::new().unwrap();
+        let mut tested = 0;
+        for name in crate::raster::font_families() {
+            let Some(id) = system_face(&engine.db, name) else {
+                continue;
+            };
+            let face = engine.face(id).unwrap();
+            let Some(a) = face.get_char_index('A' as usize) else {
+                continue;
+            };
+            if face.get_char_index('稳' as usize).is_some()
+                || face.get_char_index(' ' as usize).is_none()
+            {
+                continue;
+            }
+            let latin = engine.glyph(id, a, 16).unwrap();
+            let han = engine.bitmap(Family::Wqy, '稳', 16).unwrap().unwrap();
+            let mut line = Line::new();
+            engine.layout("A稳 稳A", 16, name, &mut line).unwrap();
+            assert_eq!(line.glyphs.len(), 4, "{name}");
+            for (index, expected) in [&latin, &han, &han, &latin].iter().enumerate() {
+                assert!(
+                    Rc::ptr_eq(&line.glyphs[index].0, expected),
+                    "{name} at {index}"
+                );
+            }
+            assert!(line.glyphs[2].1 - line.glyphs[1].1 > han.advance, "{name}");
+            assert_eq!(line.carets.len(), 6, "{name}");
+            tested += 1;
+            if tested == 2 {
+                break;
+            }
+        }
+    }
+
+    #[test]
     fn three_equal_strokes_are_replicated_on_the_native_dot_grid() {
-        let normal = shape("三", CUBIC_NATIVE_SIZE, None).unwrap();
-        let doubled = shape("三", 2 * CUBIC_NATIVE_SIZE, Some("俐方体11号")).unwrap();
+        let normal = shape("三", 12, None).unwrap();
+        let doubled = shape("三", 24, None).unwrap();
         let middle = normal.width / 2;
         let stroke_rows: Vec<_> = (0..normal.height)
             .filter(|&y| black(&normal, middle, y))
@@ -516,8 +569,8 @@ mod tests {
             .iter()
             .map(|&t| (t * f64::from(line.width)).round() as i32)
             .collect();
-        assert_eq!(points[2] - points[1], 10); // M and I have different native advances.
-        assert_eq!(points[3] - points[2], 4);
+        assert_eq!(points[2] - points[1], 6);
+        assert_eq!(points[3] - points[2], 6);
         let missing = shape(text, 12, Some("nonexistent-font-a9e35fdf")).unwrap();
         assert_eq!(missing.ink, line.ink);
         assert_eq!(
@@ -540,46 +593,5 @@ mod tests {
             .ink
             .iter()
             .all(|&byte| byte == 0));
-    }
-
-    #[test]
-    fn a_missing_symbol_does_not_replace_neighboring_cubic_glyphs() {
-        let mut engine = Engine::new().unwrap();
-        let cubic = engine.cubic;
-        assert!(engine
-            .face(cubic)
-            .unwrap()
-            .get_char_index('♞' as usize)
-            .is_none());
-        let mut line = Line::new(1);
-        engine.simple_line("M♞M", 12, &mut line).unwrap();
-        let (id, index) = engine.fallback[&'♞'];
-        let m = engine
-            .face(cubic)
-            .unwrap()
-            .get_char_index('M' as usize)
-            .unwrap();
-        let expected = engine.glyph(cubic, m, 12).unwrap();
-        let symbol = engine.glyph(id, index, 12).unwrap();
-        assert!(Rc::ptr_eq(&line.glyphs[0].0, &expected));
-        assert!(Rc::ptr_eq(&line.glyphs[1].0, &symbol));
-        assert!(Rc::ptr_eq(&line.glyphs[2].0, &expected));
-        let mut complex = Line::new(1);
-        engine
-            .shaped_line(
-                "M♞e\u{301}",
-                12,
-                LABEL_FONT,
-                fontdb::Weight::NORMAL,
-                &mut complex,
-            )
-            .unwrap();
-        assert!(Rc::ptr_eq(&complex.glyphs[0].0, &expected));
-        if id != cubic {
-            assert_eq!(
-                engine.face(id).unwrap().get_char_index('♞' as usize),
-                Some(index)
-            );
-        }
     }
 }

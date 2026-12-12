@@ -80,38 +80,11 @@ impl Model {
         let packed = self.rasterize(svg, media)?;
         raster::preview_png(&packed, media, self.head_dots().unwrap())
     }
-
-    pub async fn connect(self, use_usb: bool) -> Result<Device, String> {
-        crate::service::ensure()?;
-        for _ in 0..80 {
-            if let Some(m) = crate::service::ready_id(self, use_usb)? {
-                let mut d = Self::client(m);
-                if let Device::Client(c) = &mut d {
-                    c.transport = Some(if use_usb {
-                        crate::service::Transport::Usb
-                    } else {
-                        crate::service::Transport::Ble
-                    });
-                }
-                return Ok(d);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        }
-        Err("未发现匹配的在线设备，请在打印中心核对。".into())
-    }
-    pub fn client(m: crate::service::db::Machine) -> Device {
-        Device::Client(crate::service::Client {
-            transport: None,
-            id: m.id.clone(),
-            name: m.id,
-        })
-    }
 }
 
 pub enum Device {
     #[cfg(test)]
     Recorder(std::sync::Arc<std::sync::Mutex<Vec<u8>>>),
-    Client(crate::service::Client),
     P2(p2::Printer),
     P0(crate::p0::Printer),
     P2Usb(p2::usb::Printer),
@@ -122,7 +95,6 @@ impl Device {
         match self {
             #[cfg(test)]
             Self::Recorder(_) => "测试设备",
-            Self::Client(c) => &c.name,
             Self::P0(p) => &p.name,
             Self::P2Usb(p) => p.name(),
             Self::P2(device) => device.name(),
@@ -135,20 +107,6 @@ impl Device {
             #[cfg(test)]
             Self::Recorder(_) => None,
             Self::P0(_) | Self::P2Usb(_) => None,
-            Self::Client(c) => {
-                let id = c.id.clone();
-                Some(Box::pin(async move {
-                    loop {
-                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                        if crate::service::db::open()
-                            .and_then(|db| crate::service::db::machines(&db))
-                            .is_ok_and(|ms| !ms.iter().any(|m| m.id == id && m.online))
-                        {
-                            break;
-                        }
-                    }
-                }))
-            }
         }
     }
 
@@ -156,21 +114,12 @@ impl Device {
         match self {
             #[cfg(test)]
             Self::Recorder(_) => true,
-            Self::Client(c) => crate::service::db::open()
-                .and_then(|db| crate::service::db::machines(&db))
-                .is_ok_and(|v| v.iter().any(|m| m.id == c.id && m.online)),
             Self::P0(p) => p.connected().await,
             Self::P2Usb(p) => p.connected(),
             Self::P2(device) => device.is_connected().await,
         }
     }
 
-    pub async fn print_stock(&mut self, page: &[u8], stock: &Media) -> Result<(), String> {
-        match self {
-            Self::Client(c) => c.send(page, stock).await,
-            _ => self.print_page(page).await,
-        }
-    }
     pub async fn print_page(&mut self, page: &[u8]) -> Result<(), String> {
         match self {
             #[cfg(test)]
@@ -179,7 +128,7 @@ impl Device {
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                 Ok(())
             }
-            Self::P0(_) | Self::Client(_) => Err("队列作业缺少纸张规格".into()),
+            Self::P0(_) => Err("队列作业缺少纸张规格".into()),
             Self::P2Usb(p) => p.print_page(page).await,
             Self::P2(device) => device.print_page(page).await,
         }
@@ -190,7 +139,6 @@ impl Device {
             #[cfg(test)]
             Self::Recorder(_) => Ok(()),
             Self::P0(p) => p.disconnect().await,
-            Self::Client(_) => Ok(()),
             Self::P2Usb(p) => {
                 p.disconnect();
                 Ok(())

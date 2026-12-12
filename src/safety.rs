@@ -1,7 +1,6 @@
 //! Advisory guides in physical paper coordinates. No print path consumes these settings.
 use crate::{
     core::{Field, Media},
-    raster,
     stock::Model,
     storage,
 };
@@ -45,12 +44,8 @@ pub struct Ink {
     bottom: i64,
 }
 impl Ink {
-    pub fn measure(field: &Field, svg: &str) -> Option<Self> {
-        if svg.is_empty() {
-            return None;
-        }
+    pub fn measure(field: &Field, mask: &[bool]) -> Option<Self> {
         let (w, h) = field.footprint();
-        let mask = raster::ink_mask(svg).ok()?;
         if w == 0 || mask.len() != w as usize * h as usize {
             return None;
         }
@@ -94,6 +89,7 @@ mod tests {
     use crate::{
         area::PrintArea,
         core::{Row, Template},
+        raster,
     };
     #[test]
     fn warning_follows_real_ink_and_never_changes_page_pixels() {
@@ -105,7 +101,7 @@ mod tests {
             field.x = 0;
             field.y = 0;
             let svg="<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12'><rect x='8' y='8' width='3' height='3'/></svg>";
-            let ink = Ink::measure(&field, svg).unwrap();
+            let ink = Ink::measure(&field, &raster::ink_mask(svg).unwrap()).unwrap();
             let test =
                 |field: &Field, m: Margins| ink.excess(field, m.dots(&media), media.canvas_size());
             assert_eq!(test(&field, Margins::default()), [0; 4]);
@@ -126,7 +122,7 @@ mod tests {
                 .rasterize_in_area(&svg, &media, PrintArea::Full)
                 .unwrap();
             let (f, art) = crate::core::editor_art(&doc.elements[0], &Row::new(), "1", 0).unwrap();
-            let bounds = Ink::measure(&f, &art).unwrap();
+            let bounds = Ink::measure(&f, &raster::ink_mask(&art).unwrap()).unwrap();
             assert_eq!(bounds.excess(&f, [0; 4], media.canvas_size()), [0; 4]);
             assert!(bounds
                 .excess(&f, Margins::default().dots(&media), media.canvas_size())

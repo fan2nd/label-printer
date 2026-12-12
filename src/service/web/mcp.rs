@@ -43,6 +43,13 @@ pub async fn handle(headers: HeaderMap, Json(v): Json<Value>) -> Response {
                 let failed = result.is_err();
                 let text = match result {
                     Ok(mut data) => {
+                        // The interactive layer cache includes ink outside the print window.
+                        // MCP returns only the final, clipped page as an image.
+                        if let Some(layers) = data.get_mut("items").and_then(Value::as_array_mut) {
+                            for layer in layers.iter_mut().filter_map(Value::as_object_mut) {
+                                layer.remove("image");
+                            }
+                        }
                         if let Some(image) = data.get_mut("image") {
                             if let Some(s) = image
                                 .as_str()

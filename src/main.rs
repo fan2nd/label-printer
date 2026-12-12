@@ -4,6 +4,7 @@
 )]
 
 mod area;
+mod bitmap_font;
 #[cfg(feature = "ble")]
 mod ble_connection;
 mod breaks;
@@ -23,8 +24,6 @@ mod print_job;
 #[cfg(feature = "desktop")]
 mod resident;
 
-#[cfg(feature = "desktop")]
-mod quality;
 mod raster;
 mod retired;
 #[cfg(feature = "desktop")]

@@ -30,8 +30,6 @@ struct Cli {
 enum Command {
     /// 多设备打印中心
     Service(crate::service::Args),
-    /// P2 打印质量测试
-    Quality(crate::quality::command::QualityArgs),
     /// 列出内置耗材规格
     Media,
     /// 列出桌面端保存的本机模板
@@ -57,7 +55,7 @@ enum Command {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
-pub(crate) enum Transport {
+enum Transport {
     Usb,
     Ble,
 }
@@ -136,7 +134,6 @@ impl Content {
 pub fn run() -> Result<(), String> {
     match Cli::parse().command {
         Command::Service(args) => args.execute()?,
-        Command::Quality(args) => args.run()?,
         Command::Media => {
             for (model, stock, _) in core::builtin_media() {
                 println!(

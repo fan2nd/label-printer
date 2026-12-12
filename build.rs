@@ -24,7 +24,36 @@ struct Label {
     length_mm: u16,
 }
 
+// Preserve each original bitmap strike. The renderer opens only the sizes in use.
+fn embed_bitmap_fonts() {
+    println!("cargo:rerun-if-changed=assets/fonts");
+    let mut generated = String::new();
+    for family in ["wqy", "terminus"] {
+        let dir = format!("assets/fonts/{family}");
+        let mut sizes = BTreeSet::new();
+        for entry in fs::read_dir(&dir).expect("读取内置字体目录") {
+            let name = entry.expect("读取内置字模").file_name();
+            if let Some(size) = name.to_str().and_then(|s| s.strip_suffix(".bdf.gz")) {
+                sizes.insert(size.parse::<u32>().expect("内置字模文件名必须标明点数"));
+            }
+        }
+        assert!(!sizes.is_empty(), "{dir} 缺少字模");
+        let name = family.to_ascii_uppercase();
+        writeln!(generated, "pub const {name}: &[(u32, &[u8])] = &[").unwrap();
+        for size in sizes {
+            writeln!(generated, r#"({size}, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/{dir}/{size}.bdf.gz"))),"#).unwrap();
+        }
+        generated.push_str("];\n");
+    }
+    fs::write(
+        PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("bitmap_fonts.rs"),
+        generated,
+    )
+    .expect("生成内置字模目录");
+}
+
 fn main() {
+    embed_bitmap_fonts();
     if env::var_os("CARGO_FEATURE_DESKTOP").is_some() {
         for file in [
             "src",

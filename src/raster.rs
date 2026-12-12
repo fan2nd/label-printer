@@ -6,39 +6,45 @@ use resvg::{
 };
 use std::sync::{Arc, OnceLock};
 
-pub const LABEL_FONT: &str = "Cubic 11";
-pub(crate) const CUBIC_NATIVE_SIZE: u32 = 12;
-pub(crate) const CUBIC_BYTES: &[u8] = include_bytes!("../assets/fonts/Cubic_11.ttf");
+pub const LABEL_FONT: &str = "WQY + Terminus";
 
-pub(crate) fn is_cubic_family(name: &str) -> bool {
-    name.eq_ignore_ascii_case(LABEL_FONT)
-        || matches!(name, "俐方體11號" | "俐方體11号" | "俐方体11号")
+/// Legacy names are accepted only for reading templates and filtering installed fonts.
+pub(crate) fn is_retired_family(name: &str) -> bool {
+    let name = name.trim();
+    name.eq_ignore_ascii_case("Cubic 11")
+        || name.eq_ignore_ascii_case("Cubic11")
+        || matches!(
+            name,
+            "俐方體11號" | "俐方體11号" | "俐方体11号" | "俐方体11號"
+        )
 }
 
-pub(crate) fn uses_cubic(family: Option<&str>) -> bool {
-    resolved_family(family) == LABEL_FONT
+pub(crate) fn system_face(db: &fontdb::Database, name: &str) -> Option<fontdb::ID> {
+    let family = match name {
+        "sans-serif" => fontdb::Family::SansSerif,
+        "serif" => fontdb::Family::Serif,
+        "monospace" => fontdb::Family::Monospace,
+        "cursive" => fontdb::Family::Cursive,
+        "fantasy" => fontdb::Family::Fantasy,
+        _ => fontdb::Family::Name(name),
+    };
+    db.query(&fontdb::Query {
+        families: &[family],
+        ..Default::default()
+    })
 }
 
 pub(crate) fn resolved_family(family: Option<&str>) -> &str {
     let Some(name) = family else {
         return LABEL_FONT;
     };
-    if is_cubic_family(name) {
+    if name == LABEL_FONT || is_retired_family(name) {
         return LABEL_FONT;
     }
-    if matches!(
-        name,
-        "sans-serif" | "serif" | "monospace" | "cursive" | "fantasy"
-    ) {
+    if crate::bitmap_font::Family::named(name).is_some() || system_face(&fonts(), name).is_some() {
         return name;
     }
-    match fonts().query(&fontdb::Query {
-        families: &[fontdb::Family::Name(name)],
-        ..Default::default()
-    }) {
-        Some(_) => name,
-        None => LABEL_FONT,
-    }
+    LABEL_FONT
 }
 
 pub(crate) fn fonts() -> Arc<fontdb::Database> {
@@ -46,8 +52,15 @@ pub(crate) fn fonts() -> Arc<fontdb::Database> {
     FONTS
         .get_or_init(|| {
             let mut db = fontdb::Database::new();
-            db.load_font_source(fontdb::Source::Binary(Arc::new(CUBIC_BYTES)));
             db.load_system_fonts();
+            let retired = db
+                .faces()
+                .filter(|face| face.families.iter().any(|(n, _)| is_retired_family(n)))
+                .map(|face| face.id)
+                .collect::<Vec<_>>();
+            for id in retired {
+                db.remove_face(id)
+            }
             // Prefer fonts with Chinese glyphs. USVG can resolve additional faces
             // from the same system font database when a glyph is missing.
             let family = [
@@ -91,6 +104,9 @@ pub(crate) fn font_families() -> &'static [String] {
             .collect();
         names.sort();
         names.dedup();
+        use crate::bitmap_font::{Family, TERMINUS_NAME, WQY_NAME};
+        names.retain(|name| Family::named(name).is_none() && name != LABEL_FONT);
+        names.splice(0..0, [WQY_NAME.into(), TERMINUS_NAME.into()]);
         names
     })
 }
@@ -112,8 +128,29 @@ pub(crate) fn ink_mask(svg: &str) -> Result<Vec<bool>, String> {
         .collect())
 }
 
+/// A movable editor layer contains all ink, before paper and output-window clipping.
+#[cfg(feature = "desktop")]
+pub(crate) fn ink_preview((w, h): (u32, u32), mask: &[bool]) -> Result<String, String> {
+    if mask.len() != w as usize * h as usize {
+        return Err("元素点阵与尺寸不符。".into());
+    }
+    let stride = w.div_ceil(8) as usize;
+    let mut bytes = vec![0; stride * h as usize];
+    for (row, packed) in mask
+        .chunks_exact(w as usize)
+        .zip(bytes.chunks_exact_mut(stride))
+    {
+        for (x, &black) in row.iter().enumerate() {
+            if black {
+                packed[x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+    }
+    crate::picture::ink_png(w, h, &bytes)
+}
+
 /// Physical samples use head coordinates: the first feed row is at the top.
-pub fn sample_page(model: crate::stock::Model, m: &Media, art: &str) -> Result<Vec<u8>, String> {
+fn sample_page(model: crate::stock::Model, m: &Media, art: &str) -> Result<Vec<u8>, String> {
     let (feed, across) = m.canvas_size();
     let head = model.head_dots().unwrap();
     if across > head {

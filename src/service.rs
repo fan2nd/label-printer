@@ -213,28 +213,6 @@ fn serve(
         worker::schedule(devices, scans).await
     })
 }
-pub fn ready_id(model: Model, usb: bool) -> Result<Option<db::Machine>> {
-    let c = db::open()?;
-    let mut found = Vec::new();
-    for m in db::machines(&c)?
-        .into_iter()
-        .filter(|m| m.online && !m.ambiguous && m.model == model)
-    {
-        if c.query_row(
-            "select exists(select 1 from endpoints where machine=? and online and usb=?)",
-            rusqlite::params![m.id, usb],
-            |r| r.get::<_, bool>(0),
-        )
-        .map_err(err)?
-        {
-            found.push(m)
-        }
-    }
-    if found.len() > 1 {
-        return Err("有多台匹配设备，请在打印中心指定设备 UUID。".into());
-    }
-    Ok(found.pop())
-}
 #[derive(clap::Args)]
 pub struct Args {
     #[command(subcommand)]
@@ -421,57 +399,4 @@ fn preview(c: &rusqlite::Connection, r: &Request) -> Result<page::Page> {
     let mut page = page::render(r, &stock, model)?;
     page.preview = crate::raster::reading_preview(page.preview, model)?.0;
     Ok(page)
-}
-pub struct Client {
-    pub transport: Option<Transport>,
-    pub id: String,
-    pub name: String,
-}
-impl Client {
-    pub async fn send(&self, pixels: &[u8], media: &Media) -> Result<()> {
-        let mut c = db::open()?;
-        let id = Uuid::new_v4();
-        let m = db::machines(&c)?
-            .into_iter()
-            .find(|m| m.id == self.id)
-            .ok_or("设备不存在")?;
-        if m.media.as_deref() != Some(&media.id.to_string()) {
-            return Err(format!(
-                "请在打印中心为 {} 登记当前装入的 {}。",
-                m.alias, media.name
-            ));
-        }
-        let r = Request {
-            area: None,
-            model: None,
-            transport: self.transport,
-            job_id: id,
-            sequence: default_sequence(),
-            device: Some(Uuid::parse_str(&self.id).map_err(err)?),
-            media: Some(media.id),
-            material: String::new(),
-            title: String::new(),
-            fields: Row::new(),
-            template: None,
-            copies: 1,
-            breaks: Default::default(),
-            raster: Some(pixels.to_vec()),
-        };
-        db::submit_from(&mut c, &r, "本机打印")?;
-        loop {
-            let (s, reason): (String, String) = c
-                .query_row(
-                    "select phase,reason from jobs where id=?",
-                    [id.to_string()],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .map_err(err)?;
-            match s.as_str() {
-                "finished" => return Ok(()),
-                "held" | "uncertain" => return Err(format!("{reason} · 请在打印中心处理。")),
-                _ => {}
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(160)).await;
-        }
-    }
 }

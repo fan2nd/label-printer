@@ -166,29 +166,46 @@ pub(crate) fn wrap<'a>(
     }))
 }
 
-/// Cubic 11 is drawn on a 12 ppem grid. Only automatic sizing calls this helper.
-pub(crate) fn native_sizes(min: u32, cap: u32, font: Option<&str>) -> impl Iterator<Item = u32> {
-    let grid = crate::raster::CUBIC_NATIVE_SIZE;
-    let last = if crate::raster::uses_cubic(font) {
-        cap / grid
-    } else {
-        0
-    };
-    (min.max(1).div_ceil(grid)..=last)
-        .rev()
-        .map(move |n| n * grid)
+/// Resolve substitutions before deciding whether the whole line uses native dots.
+fn native_grid(
+    value: &str,
+    size: u32,
+    chosen: Option<crate::bitmap_font::Family>,
+) -> Result<bool, String> {
+    use crate::bitmap_font::Family;
+    if !Family::Wqy.exact(size) && !Family::Terminus.exact(size) {
+        return Ok(false);
+    }
+    let mut has_bitmap = false;
+    for c in value.chars().filter(|c| !c.is_whitespace()) {
+        let family = chosen.unwrap_or_else(|| Family::preferred(c));
+        if let Some((_, _, ppem)) = family.resolve(size, c)? {
+            if size % ppem != 0 {
+                return Ok(false);
+            }
+            has_bitmap = true;
+        }
+    }
+    Ok(has_bitmap)
 }
 
 /// Prefer the largest native grid that fits, then use the usual measured size search.
 /// The successful probe is returned so callers can reuse its actual line breaks.
 pub(crate) fn fit_size<T>(
+    value: &str,
     cap: u32,
     font: Option<&str>,
     mut probe: impl FnMut(u32) -> Result<Option<T>, String>,
 ) -> Result<Option<(u32, T)>, String> {
-    for size in native_sizes(1, cap, font) {
-        if let Some(value) = probe(size)? {
-            return Ok(Some((size, value)));
+    let name = crate::raster::resolved_family(font);
+    let chosen = crate::bitmap_font::Family::named(name);
+    if name == crate::raster::LABEL_FONT || chosen.is_some() {
+        for size in (1..=cap).rev() {
+            if native_grid(value, size, chosen)? {
+                if let Some(value) = probe(size)? {
+                    return Ok(Some((size, value)));
+                }
+            }
         }
     }
     let mut lo = 1;
@@ -215,7 +232,7 @@ pub(crate) fn fit<'a>(
     manual: &[usize],
     part: bool,
 ) -> Result<Option<TextPlan<'a>>, String> {
-    Ok(fit_size(cap, font, |size| {
+    Ok(fit_size(value, cap, font, |size| {
         Ok(wrap(value, width, size, font, manual, part)?.filter(|p| p.height <= height))
     })?
     .map(|(_, plan)| plan))
@@ -225,10 +242,28 @@ pub(crate) fn fit<'a>(
 mod tests {
     use super::*;
     #[test]
+    fn size_search_accounts_for_the_actual_scripts_on_the_label() {
+        for (text, cap, expected) in [
+            ("稳压", 15, 15),
+            ("RP2354A", 15, 14),
+            ("10 kΩ ±1%", 23, 22),
+            ("稳压 3.3V", 23, 16),
+            ("稳压 3.3V", 29, 28),
+        ] {
+            let plan = fit(text, 500, 48, cap, None, &[], false).unwrap().unwrap();
+            assert_eq!(plan.size, expected, "{text}");
+        }
+        let fallback = fit("稳压", 500, 48, 22, Some("Terminus"), &[], false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fallback.size, 16);
+    }
+
+    #[test]
     fn centered_part_prefers_native_pixels_and_can_fit_a_narrower_area() {
         let part = "RP2354A";
         let roomy = fit(part, 300, 100, 29, None, &[], true).unwrap().unwrap();
-        assert_eq!((roomy.size, roomy.lines.as_slice()), (24, &[part][..]));
+        assert_eq!((roomy.size, roomy.lines.as_slice()), (28, &[part][..]));
 
         let system = fit(part, 300, 100, 29, Some("sans-serif"), &[], true)
             .unwrap()

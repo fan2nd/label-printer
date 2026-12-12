@@ -60,6 +60,10 @@ pub fn import(path: &Path, view_size: (u32, u32)) -> Result<Field, String> {
     let (w, h) = fit(width, height, mw, mh);
     Ok(Field {
         detail_fields: Vec::new(),
+        diagonal: None,
+        auto_size: false,
+        auto_wrap: None,
+        center_anchor: false,
         breaks: Default::default(),
         rotation: 0,
         stroke_dots: 1,
@@ -156,6 +160,11 @@ pub(crate) fn monochrome_image(w: u32, h: u32, bits: &[u8]) -> Result<String, St
 }
 
 fn monochrome_strip(x: u32, w: u32, h: u32, bits: &[u8]) -> Result<String, String> {
+    let url = ink_png(w, h, bits)?;
+    Ok(format!("<image xmlns:xlink='http://www.w3.org/1999/xlink' x='{x}' width='{w}' height='{h}' image-rendering='optimizeSpeed' xlink:href='{url}'/>"))
+}
+
+pub(crate) fn ink_png(w: u32, h: u32, bits: &[u8]) -> Result<String, String> {
     let mut out = Vec::new();
     {
         let mut enc = png::Encoder::new(&mut out, w, h);
@@ -169,8 +178,7 @@ fn monochrome_strip(x: u32, w: u32, h: u32, bits: &[u8]) -> Result<String, Strin
             .map_err(|_| "无法生成点阵图像。")?;
         writer.finish().map_err(|_| "无法生成点阵图像。")?;
     }
-    let data = STANDARD.encode(out);
-    Ok(format!("<image xmlns:xlink='http://www.w3.org/1999/xlink' x='{x}' width='{w}' height='{h}' image-rendering='optimizeSpeed' xlink:href='data:image/png;base64,{data}'/>"))
+    Ok(format!("data:image/png;base64,{}", STANDARD.encode(out)))
 }
 
 #[cfg(all(test, feature = "desktop"))]
