@@ -12,39 +12,51 @@ pub(crate) struct TextRaster {
     pub height: u32,
     /// One bit per dot, black = 1, most significant bit first, padded per row.
     pub ink: Vec<u8>,
+    pub carets: Vec<f64>,
 }
 
 pub(crate) fn measure(text: &str, size: u32, family: Option<&str>) -> Result<(u32, u32), String> {
     Ok(layout(text, size, family)?.size())
 }
 
-/// Character boundaries in the tight ink box used by the break editor.
-pub(crate) fn carets(text: &str, size: u32, family: Option<&str>) -> Result<Vec<f64>, String> {
-    let line = layout(text, size, family)?;
-    let width = f64::from(line.right - line.left);
-    Ok(line
-        .carets
-        .into_iter()
-        .map(|x| ((x - f64::from(line.left)) / width).clamp(0., 1.))
-        .collect())
+pub(crate) fn shape(text: &str, size: u32, family: Option<&str>) -> Result<TextRaster, String> {
+    shape_line(text, size, family, false)
 }
 
-pub(crate) fn shape(text: &str, size: u32, family: Option<&str>) -> Result<TextRaster, String> {
+/// The editing overlay uses the same hinted glyphs and tight bounds as the ink.
+pub(crate) fn shape_line(
+    text: &str,
+    size: u32,
+    family: Option<&str>,
+    editing: bool,
+) -> Result<TextRaster, String> {
     let line = layout(text, size, family)?;
     let (width, height) = line.size();
     let stride = width.div_ceil(8) as usize;
     let mut ink = vec![0; stride * height as usize];
-    for (glyph, x, y) in &line.glyphs {
+    for (glyph, x, y, scale) in &line.glyphs {
         for &(start, end, row) in &glyph.runs {
-            let left = (x + start - line.left) as usize;
-            let right = (x + end - line.left) as usize;
-            let y = (y + row - line.top) as usize;
-            for x in left..right {
-                ink[y * stride + x / 8] |= 0x80 >> (x % 8);
+            let left = (x + start * scale - line.left) as usize;
+            let right = (x + end * scale - line.left) as usize;
+            let y = (y + row * scale - line.top) as usize;
+            for row in y..y + *scale as usize {
+                for x in left..right {
+                    ink[row * stride + x / 8] |= 0x80 >> (x % 8);
+                }
             }
         }
     }
-    Ok(TextRaster { width, height, ink })
+    let carets = if editing {
+        line.utf16_stops(text)
+    } else {
+        Vec::new()
+    };
+    Ok(TextRaster {
+        width,
+        height,
+        ink,
+        carets,
+    })
 }
 
 struct Glyph {
@@ -159,7 +171,7 @@ impl Glyph {
 }
 
 struct Line {
-    glyphs: Vec<(Rc<Glyph>, i32, i32)>,
+    glyphs: Vec<(Rc<Glyph>, i32, i32, i32)>,
     carets: Vec<f64>,
     left: i32,
     top: i32,
@@ -179,14 +191,35 @@ impl Line {
         }
     }
 
-    fn place(&mut self, glyph: Rc<Glyph>, x: i32, y: i32) {
+    fn place(&mut self, glyph: Rc<Glyph>, x: i32, y: i32, scale: i32) {
         if let Some((l, t, r, b)) = glyph.bounds {
-            self.left = self.left.min(x + l);
-            self.right = self.right.max(x + r);
-            self.top = self.top.min(y + t);
-            self.bottom = self.bottom.max(y + b);
-            self.glyphs.push((glyph, x, y));
+            self.left = self.left.min(x + l * scale);
+            self.right = self.right.max(x + r * scale);
+            self.top = self.top.min(y + t * scale);
+            self.bottom = self.bottom.max(y + b * scale);
+            self.glyphs.push((glyph, x, y, scale));
         }
+    }
+
+    // Browser selectionStart/End count UTF-16 code units. All offsets inside
+    // one grapheme share its start so the caret never splits a composed glyph.
+    fn utf16_stops(&self, text: &str) -> Vec<f64> {
+        use unicode_segmentation::UnicodeSegmentation;
+        let width = f64::from(self.right - self.left);
+        let mut stops = Vec::with_capacity(text.len() + 1);
+        let mut scalar = 0;
+        for cluster in text.graphemes(true) {
+            let pen = self
+                .carets
+                .get(scalar)
+                .copied()
+                .unwrap_or(f64::from(self.right));
+            let stop = ((pen - f64::from(self.left)) / width).clamp(0., 1.);
+            stops.extend(std::iter::repeat_n(stop, cluster.encode_utf16().count()));
+            scalar += cluster.chars().count();
+        }
+        stops.push(1.);
+        stops
     }
 
     fn size(&self) -> (u32, u32) {
@@ -266,16 +299,26 @@ impl Engine {
         Ok(self.cache(key, g))
     }
 
-    fn bitmap(&mut self, family: Family, c: char, size: u32) -> Result<Option<Rc<Glyph>>, String> {
+    fn bitmap(
+        &mut self,
+        family: Family,
+        c: char,
+        size: u32,
+    ) -> Result<Option<(Rc<Glyph>, i32)>, String> {
         let Some((family, bitmap, ppem)) = family.resolve(size, c)? else {
             return Ok(None);
         };
-        let key = GlyphKey::Bitmap(family, c, size);
-        if let Some(g) = self.glyphs.get(&key) {
-            return Ok(Some(g.clone()));
-        }
-        let glyph = Glyph::from_bitmap(bitmap, size, ppem);
-        Ok(Some(self.cache(key, glyph)))
+        // Searching a box without a user cap can visit every exact multiple.
+        // Cache just the native glyph. Multiply its metrics during measurement,
+        // then expand runs only when the final size is actually painted.
+        let scale = if size % ppem == 0 { size / ppem } else { 1 };
+        let grid = size / scale;
+        let key = GlyphKey::Bitmap(family, c, grid);
+        let glyph = match self.glyphs.get(&key) {
+            Some(g) => g.clone(),
+            None => self.cache(key, Glyph::from_bitmap(bitmap, grid, ppem)),
+        };
+        Ok(Some((glyph, scale as i32)))
     }
 
     fn fallback_face(&mut self, c: char) -> Result<fontdb::ID, String> {
@@ -337,10 +380,10 @@ impl Engine {
                 pen = self.shaped_run(&text[start..at], size, id, pen, line)?;
                 span = None;
             }
-            if let Some(g) = ink {
+            if let Some((g, scale)) = ink {
                 line.carets.push(f64::from(pen));
-                let advance = g.advance;
-                line.place(g, pen, 0);
+                let advance = g.advance * scale;
+                line.place(g, pen, 0, scale);
                 pen += advance;
             } else if let Some(id) = system {
                 span = Some((at, id));
@@ -405,7 +448,7 @@ impl Engine {
                 count += g.text.chars().count();
             }
             end = x + glyph.advance;
-            line.place(glyph, x, y);
+            line.place(glyph, x, y, 1);
         }
         anchors.push((count, end));
         for pair in anchors.windows(2) {
@@ -481,7 +524,7 @@ mod tests {
         for size in [12, 14, 16, 24, 28, 32] {
             let mixed = layout(text, size, None).unwrap();
             assert_eq!(mixed.glyphs.len(), text.chars().count());
-            for ((g, _, y), c) in mixed.glyphs.iter().zip(text.chars()) {
+            for ((g, _, y, _), c) in mixed.glyphs.iter().zip(text.chars()) {
                 let family = if "稳压，".contains(c) {
                     WQY_NAME
                 } else {
@@ -519,7 +562,7 @@ mod tests {
                 continue;
             }
             let latin = engine.glyph(id, a, 16).unwrap();
-            let han = engine.bitmap(Family::Wqy, '稳', 16).unwrap().unwrap();
+            let (han, _) = engine.bitmap(Family::Wqy, '稳', 16).unwrap().unwrap();
             let mut line = Line::new();
             engine.layout("A稳 稳A", 16, name, &mut line).unwrap();
             assert_eq!(line.glyphs.len(), 4, "{name}");
@@ -560,10 +603,22 @@ mod tests {
     }
 
     #[test]
+    fn browser_carets_do_not_split_supplementary_or_combining_characters() {
+        let mut line = Line::new();
+        line.left = 0;
+        line.right = 40;
+        line.carets = vec![0., 10., 20., 25., 30., 40.];
+        assert_eq!(
+            line.utf16_stops("A𠮷e\u{301}Z"),
+            [0., 0.25, 0.25, 0.5, 0.5, 0.75, 1.]
+        );
+    }
+
+    #[test]
     fn part_number_carets_follow_hinted_advances_and_measure_matches_the_packed_ink() {
         let text = "IMIM";
-        let line = shape(text, 12, None).unwrap();
-        let stops = carets(text, 12, None).unwrap();
+        let line = shape_line(text, 12, None, true).unwrap();
+        let stops = &line.carets;
         assert_eq!(stops.len(), text.len() + 1);
         let points: Vec<_> = stops
             .iter()
@@ -571,12 +626,9 @@ mod tests {
             .collect();
         assert_eq!(points[2] - points[1], 6);
         assert_eq!(points[3] - points[2], 6);
-        let missing = shape(text, 12, Some("nonexistent-font-a9e35fdf")).unwrap();
+        let missing = shape_line(text, 12, Some("nonexistent-font-a9e35fdf"), true).unwrap();
         assert_eq!(missing.ink, line.ink);
-        assert_eq!(
-            carets(text, 12, Some("nonexistent-font-a9e35fdf")).unwrap(),
-            stops
-        );
+        assert_eq!(&missing.carets, stops);
         for size in [1, 8, 12, 16, 20, 24] {
             let line = shape("· SSD 100 Ω", size, None).unwrap();
             assert_eq!(

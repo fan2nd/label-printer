@@ -833,20 +833,57 @@ header .doc-title:is(:hover, :focus) {
 }
 .font-settings {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 7.25em;
-  gap: 4px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: inherit;
+  font-variant-numeric: tabular-nums;
 }
 .font-settings select {
-  padding-inline: 3px;
   text-overflow: ellipsis;
 }
-.font-settings label {
-  gap: 2px;
+.size-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 6.25em;
+  gap: 8px;
+}
+.size-mode {
+  display: flex;
+}
+.size-mode button {
+  flex: 1;
+  padding: 0;
+  border-radius: 6px 0 0 6px;
+}
+.size-mode button + button {
+  margin-left: -1px;
+  border-radius: 0 6px 6px 0;
+}
+.size-mode button:is([aria-pressed="true"], :focus-visible) {
+  z-index: 1;
+}
+.part-size,
+.measured-size {
+  display: grid;
+  align-content: center;
+  min-height: 36px;
+  line-height: 1.15;
   white-space: nowrap;
 }
-.font-settings input {
-  width: 0;
-  padding: 0 3px;
+.measured-size {
+  justify-items: end;
+}
+.size-options {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px;
+}
+.font-settings label {
+  gap: 4px;
+  white-space: nowrap;
+}
+.font-settings input[type="number"] {
+  width: 4.25em;
+  padding-inline: 4px;
 }
 .coords input {
   width: 0;
@@ -944,6 +981,10 @@ header .doc-title:is(:hover, :focus) {
   .property-block button {
     height: 32px;
   }
+  .part-size,
+  .measured-size {
+    min-height: 32px;
+  }
 }
 @media (max-width: 1120px) {
   .edit-actions button span,
@@ -961,10 +1002,6 @@ header .doc-title:is(:hover, :focus) {
 @media (min-width: 761px) and (max-width: 960px) {
   .font-settings {
     font-size: 13px;
-  }
-  .font-settings select {
-    padding-inline: 1px;
-    font-size: 12px;
   }
   .workspace {
     grid-template-columns: 170px minmax(0, 1fr) 240px;

@@ -26,6 +26,7 @@ export function useEditor(
   margins: Ref<number[]>,
   center: Ref<boolean>,
   model: Ref<string>,
+  editingText: () => boolean,
 ) {
   const view = computed<View>(() => ({
     w: t.value?.media.printable_length_dots,
@@ -271,7 +272,7 @@ export function useEditor(
     }
   }
   function protect(e: BeforeUnloadEvent) {
-    if (history.dirty.value) {
+    if (history.dirty.value || editingText()) {
       e.preventDefault();
       e.returnValue = true;
     }

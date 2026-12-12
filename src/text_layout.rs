@@ -99,6 +99,11 @@ pub(crate) fn wrap<'a>(
             .collect();
         char_base += raw.chars().count() + 1;
         if paragraph.is_empty() {
+            if !lines.is_empty() {
+                height += gap;
+            }
+            height += size;
+            lines.push(raw.strip_suffix('\r').unwrap_or(raw));
             continue;
         }
         let ends = boundaries(paragraph, &local, part);

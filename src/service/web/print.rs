@@ -14,6 +14,8 @@ struct Layout {
     #[serde(default)]
     sample: Option<String>,
     #[serde(default)]
+    edit_id: Option<Uuid>,
+    #[serde(default)]
     transport: Option<Transport>,
 }
 impl Layout {
@@ -51,11 +53,13 @@ impl Layout {
             let mut items = vec![];
             let margins = safety::load(self.model, m.id)?.dots(m);
             for (n, f) in self.template.elements.iter().enumerate() {
-                let (mut bounds, svg, lines, error) = match core::Artwork::new(f, row, &seq, n) {
-                    Ok(art) => (art.bounds, Some(art.image), art.lines, None),
-                    Err(e) if editing => (f.clone(), None, Vec::new(), Some(e)),
-                    Err(e) => return Err(format!("第 {} 张，元素 {}，{e}", i + 1, n + 1)),
-                };
+                let active = editing && self.edit_id == Some(f.id) && f.kind == core::Kind::Text;
+                let (mut bounds, svg, lines, edit_lines, error) =
+                    match core::Artwork::render(f, row, &seq, active) {
+                        Ok(art) => (art.bounds, Some(art.image), art.lines, art.edit_lines, None),
+                        Err(e) if editing => (f.clone(), None, Vec::new(), Vec::new(), Some(e)),
+                        Err(e) => return Err(format!("第 {} 张，元素 {}，{e}", i + 1, n + 1)),
+                    };
                 if editing {
                     // Measure once per layer and reuse these exact dots for the
                     // interactive overlay, warning distances and die-cut test.
@@ -80,7 +84,14 @@ impl Layout {
                     } else {
                         None
                     };
-                    info["items"].as_array_mut().unwrap().push(json!({"breaks":breaks,"field":bounds,"image":image,"lines":lines,"error":error,"excess":excess,"outside":outside}));
+                    let mut item = json!({
+                        "breaks":breaks, "field":bounds, "image":image, "lines":lines,
+                        "error":error, "excess":excess, "outside":outside
+                    });
+                    if active {
+                        item["edit_lines"] = json!(edit_lines);
+                    }
+                    info["items"].as_array_mut().unwrap().push(item);
                 }
                 items.push((bounds, svg));
             }
@@ -215,7 +226,19 @@ mod tests {
             let payload = json!({"model":"P2","template":t,"rows":[{"型号":"TLV75533PDBVR"}]});
             let result = preview(&payload).unwrap();
             let item = &result["items"][0];
+            assert!(item.get("edit_lines").is_none());
+            let mut editing = payload.clone();
+            editing["edit_id"] = json!(t.elements[0].id);
+            let live = preview(&editing).unwrap();
+            assert_eq!(live["image"], result["image"]);
+            assert_eq!(live["preview_id"], result["preview_id"]);
+            let line = &live["items"][0]["edit_lines"][0];
+            assert_eq!(line["start"], 0);
+            assert_eq!(line["end"], 13);
+            assert_eq!(line["carets"].as_array().unwrap().len(), 14);
             let b: core::Field = decode(&item["field"]).unwrap();
+            let (width, height) = b.footprint();
+            assert_eq!(line["rect"], json!([b.x, b.y, width, height]));
             let png = STANDARD
                 .decode(
                     item["image"]

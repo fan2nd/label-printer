@@ -1,14 +1,22 @@
+<script lang="ts">
+// Remember a fixed size while its empty text field has no ink to measure.
+const previousSizes = new WeakMap<object, number>();
+</script>
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { api, catalog as cat, type Obj } from "./api";
 import type { useEditor } from "./editor";
 import { binding, tools, contentHints } from "./tools";
-import { place } from "./geometry";
+import { place, fieldBox } from "./geometry";
+import type { PreviewDraft } from "./usePreview";
 
 const props = defineProps<{
   editor: ReturnType<typeof useEditor>;
   turns: number;
   pending: boolean;
+  batch: boolean;
+  draft?: PreviewDraft;
+  previewError?: string;
 }>();
 const emit = defineEmits<{ drawLine: [] }>();
 const focus = defineModel<boolean>("focus", { required: true });
@@ -42,18 +50,74 @@ const automaticFontHint =
 function fontLabel(family: string) {
   return family === "WenQuanYi Bitmap Song" ? "文泉驿点阵宋体" : family;
 }
+const draft = computed(() =>
+  props.draft?.id === current.value?.id ? props.draft : undefined,
+);
+const draftValue = computed(() =>
+  draft.value && "value" in draft.value ? draft.value.value : undefined,
+);
+const shownRect = computed(() =>
+  draft.value && "field" in draft.value
+    ? fieldBox(draft.value.field, view.value)
+    : rect.value,
+);
 const titleKey = computed(() => binding(current.value));
-const fitted = computed(
-  () => current.value?.auto_size || current.value?.detail_fields?.length,
+const editingData = computed(
+  () => !source.value && !focus.value && titleKey.value,
+);
+const content = computed({
+  get: () =>
+    draftValue.value ??
+    (editingData.value ? row.value[editingData.value] : current.value.text),
+  set(value: string) {
+    if (editingData.value) row.value[editingData.value] = value;
+    else current.value.text = value;
+  },
+});
+watch(
+  () => draftValue.value !== undefined,
+  (editing) => {
+    if (editing) source.value = false;
+  },
+);
+const part = computed(() => !!current.value?.detail_fields?.length);
+const fitted = computed(() => !!current.value?.auto_size || part.value);
+const lines = computed<Obj[]>(() =>
+  props.previewError ? [] : (currentItem.value?.lines ?? []),
+);
+const bodySize = computed<number | undefined>(
+  () => lines.value.find((l) => !l.heading)?.size,
+);
+const headingSize = computed(() => lines.value.find((l) => l.heading)?.size);
+const fixedSize = computed(
+  () => current.value.font_size ?? currentItem.value?.field.font_size ?? 12,
 );
 const coords = ["x", "y", "w", "h"] as const;
 const rotated = computed(
   () => ((current.value?.rotation || 0) + 90 * props.turns) % 360,
 );
-function setFitted(e: Event) {
+
+// A click can commit canvas input before its final raster has arrived.
+const requestedMode = ref<boolean>();
+watch([current, row], () => (requestedMode.value = undefined));
+watch(
+  () => props.pending,
+  (pending) => {
+    if (!pending && requestedMode.value !== undefined)
+      setFitted(requestedMode.value);
+  },
+);
+function setFitted(enabled: boolean) {
+  requestedMode.value = undefined;
+  if (enabled === fitted.value) return;
+  if (props.pending) {
+    requestedMode.value = enabled;
+    return;
+  }
+
   const f = current.value,
     b = rect.value!;
-  const enabled = (e.target as HTMLInputElement).checked;
+  if (enabled) previousSizes.set(f, fixedSize.value);
   const w = enabled
     ? Math.max(b.w, Math.round(area.value.effective.w * 0.7))
     : b.w;
@@ -76,11 +140,24 @@ function setFitted(e: Event) {
         h: swap ? w : h,
         auto_size: enabled,
         center_anchor: !enabled,
+        font_size: enabled
+          ? undefined
+          : (bodySize.value ?? previousSizes.get(f) ?? 12),
       },
       next,
       view.value,
     ),
   );
+}
+function updateSize(e: Event) {
+  const input = e.target as HTMLInputElement;
+  if (input.validity.valid) {
+    current.value.font_size = input.value ? input.valueAsNumber : undefined;
+  } else if (e.type === "change") {
+    input.value = String(
+      fitted.value ? (current.value.font_size ?? "") : fixedSize.value,
+    );
+  }
 }
 function changeStroke(e: Event) {
   const f = current.value,
@@ -131,10 +208,13 @@ async function applyBreaks(remember: boolean) {
     </h2>
     <button class="quiet" @click="pick(-1)">标签规格</button>
   </div>
-  <template v-if="selection.length === 1 && rect">
+  <template v-if="selection.length === 1 && shownRect">
     <section v-if="contentHints[current.kind]" class="property-block">
       <div class="row">
-        <strong>{{ titleKey && !source ? titleKey : "内容" }}</strong>
+        <strong>
+          {{ editingData || "内容" }}
+          <small v-if="batch">{{ editingData ? "仅本张" : "全部记录" }}</small>
+        </strong>
         <button
           class="quiet"
           v-if="titleKey || source"
@@ -143,8 +223,8 @@ async function applyBreaks(remember: boolean) {
           {{ source ? "填写数据" : "变量表达式" }}
         </button>
       </div>
-      <template v-if="titleKey && !source && !focus">
-        <input :aria-label="titleKey" v-model="row[titleKey]" />
+      <template v-if="editingData">
+        <input :aria-label="editingData" v-model="content" />
         <div class="grid details-inputs" v-if="current.detail_fields?.length">
           <label v-for="key in current.detail_fields" :key="key"
             >{{ key }}<input v-model="row[key]"
@@ -155,7 +235,7 @@ async function applyBreaks(remember: boolean) {
         v-else
         ref="textInput"
         aria-label="内容"
-        v-model="current.text"
+        v-model="content"
         :placeholder="focus ? '' : contentHints[current.kind]"
         @focus="focus = true"
         @blur="focus = false"
@@ -164,6 +244,10 @@ async function applyBreaks(remember: boolean) {
         currentItem.error
       }}</small>
       <div v-if="current.kind === 'Text'" class="font-settings">
+        <div v-if="batch" class="row">
+          <strong>排版</strong>
+          <small>全部记录</small>
+        </div>
         <select
           aria-label="字体"
           :title="current.font_family || automaticFontHint"
@@ -184,39 +268,73 @@ async function applyBreaks(remember: boolean) {
             {{ fontLabel(f) }}
           </option>
         </select>
-        <label
-          >{{ fitted ? "上限" : "字号"
-          }}<input
-            type="number"
-            min="1"
-            max="384"
-            v-model.number="current.font_size"
-          />
-          点</label
-        >
-      </div>
-      <div v-if="current.kind === 'Text'" class="row">
-        <label v-if="!current.detail_fields?.length"
-          ><input
-            type="checkbox"
-            :checked="!!current.auto_size"
-            @change="setFitted"
-          />自动字号</label
-        >
-        <small v-else
-          >自动字号
-          {{ currentItem?.lines?.find((l: Obj) => !l.heading)?.size ?? "—" }}
-          点</small
-        >
-        <label v-if="fitted"
-          ><input
-            type="checkbox"
-            :checked="current.auto_wrap !== false"
-            @change="
-              current.auto_wrap = ($event.target as HTMLInputElement).checked
-            "
-          />自动换行</label
-        >
+        <div class="size-row">
+          <div v-if="part" class="part-size">
+            <span>自动字号</span>
+            <small v-if="headingSize">品牌类型 {{ headingSize }} 点</small>
+          </div>
+          <div v-else class="size-mode" role="group" aria-label="字号模式">
+            <button :aria-pressed="!fitted" @click="setFitted(false)">
+              固定
+            </button>
+            <button :aria-pressed="fitted" @click="setFitted(true)">
+              自动
+            </button>
+          </div>
+          <output
+            v-if="fitted"
+            aria-label="本张实际字号"
+            :aria-busy="pending"
+            class="measured-size"
+          >
+            <span>
+              {{ part ? "型号" : "本张" }}
+              <b>{{ bodySize ?? "—" }}</b> 点
+            </span>
+            <small v-if="bodySize && bodySize === current.font_size">
+              已达上限
+            </small>
+          </output>
+          <label v-else>
+            <input
+              aria-label="字号"
+              type="number"
+              min="1"
+              max="384"
+              required
+              :value="fixedSize"
+              @input="updateSize"
+              @change="updateSize"
+            />
+            点
+          </label>
+        </div>
+        <div v-if="fitted" class="size-options">
+          <label>
+            <input
+              type="checkbox"
+              :checked="current.auto_wrap !== false"
+              @change="
+                current.auto_wrap = ($event.target as HTMLInputElement).checked
+              "
+            />
+            自动换行
+          </label>
+          <label>
+            上限
+            <input
+              aria-label="字号上限"
+              type="number"
+              min="1"
+              max="384"
+              placeholder="不限"
+              :value="current.font_size"
+              @input="updateSize"
+              @change="updateSize"
+            />
+            点
+          </label>
+        </div>
       </div>
       <button
         v-if="currentItem?.breaks"
@@ -286,7 +404,7 @@ async function applyBreaks(remember: boolean) {
           <input
             type="number"
             :step="unit === 'mm' ? 0.1 : 1"
-            :value="+(rect[k] * scale).toFixed(2)"
+            :value="+(shownRect[k] * scale).toFixed(2)"
             :readonly="
               i > 1 &&
               ((current.kind === 'Text' && !fitted) || current.kind === 'Line')

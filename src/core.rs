@@ -573,27 +573,90 @@ pub(crate) struct PrintedLine {
     pub heading: bool,
 }
 
-struct CenteredLine {
-    info: PrintedLine,
-    x: u32,
-    y: u32,
+/// Browser insertion offsets are UTF-16 units into the expanded value.
+/// Coordinates use the same paper axes as the submitted raster.
+#[derive(Debug, Serialize)]
+pub(crate) struct EditLine {
+    pub start: usize,
+    pub end: usize,
+    pub size: u32,
+    pub rect: [i64; 4],
+    pub carets: Vec<f64>,
+}
+
+/// The final size is chosen before rasterization. Ordinary text, auto-sized
+/// lines and part headings use the same bitmap and positioning code.
+struct InkLine {
+    text: String,
+    size: u32,
+    w: u32,
+    h: u32,
     image: String,
+    start: Option<usize>,
+    carets: Vec<f64>,
+}
+
+impl InkLine {
+    fn paint(
+        text: &str,
+        size: u32,
+        font: Option<&str>,
+        start: Option<usize>,
+    ) -> Result<Self, String> {
+        let (w, h, image, carets) = if text.trim().is_empty() {
+            let stops = if start.is_some() {
+                vec![0.5; text.encode_utf16().count() + 1]
+            } else {
+                Vec::new()
+            };
+            (0, size, String::new(), stops)
+        } else {
+            let ink = crate::thermal_font::shape_line(text, size, font, start.is_some())?;
+            let image = crate::picture::monochrome_image(ink.width, ink.height, &ink.ink)?;
+            (ink.width, ink.height, image, ink.carets)
+        };
+        Ok(Self {
+            text: text.to_owned(),
+            size,
+            w,
+            h,
+            image,
+            start,
+            carets,
+        })
+    }
+
+    // An unbreakable model wider than the box even at one dot must still
+    // stay in its region. Caret fractions are independent of this scaling.
+    fn constrain(&mut self, width: u32, height: u32) {
+        if self.w <= width && self.h <= height {
+            return;
+        }
+        let (w, h) = (self.w, self.h);
+        let scale = (width as f64 / w as f64).min(height as f64 / h as f64);
+        self.w = ((w as f64 * scale) as u32).max(1);
+        self.h = ((h as f64 * scale) as u32).max(1);
+        self.image = format!(
+            "<svg width='{}' height='{}' viewBox='0 0 {w} {h}'>{}</svg>",
+            self.w, self.h, self.image
+        );
+    }
 }
 
 /// Transform a line's tight bounds inside a rotated field into paper coordinates.
 fn line_paper_rect(f: &Field, x: u32, y: u32, w: u32, h: u32) -> [i64; 4] {
+    // A terminal newline has a virtual caret below the last printed row.
+    // Rotating that row can legitimately put it above or left of the field.
+    let (x, y, w, h) = (i64::from(x), i64::from(y), i64::from(w), i64::from(h));
+    let rx = i64::from(f.w) - x - w;
+    let ry = i64::from(f.h) - y - h;
     let (dx, dy, rw, rh) = match f.rotation {
-        90 => (f.h.saturating_sub(y + h), x, h, w),
-        180 => (f.w.saturating_sub(x + w), f.h.saturating_sub(y + h), w, h),
-        270 => (y, f.w.saturating_sub(x + w), h, w),
+        90 => (ry, x, h, w),
+        180 => (rx, ry, w, h),
+        270 => (y, rx, h, w),
         _ => (x, y, w, h),
     };
-    [
-        f.x + i64::from(dx),
-        f.y + i64::from(dy),
-        i64::from(rw),
-        i64::from(rh),
-    ]
+    [f.x.saturating_add(dx), f.y.saturating_add(dy), rw, rh]
 }
 
 #[cfg(test)]
@@ -620,6 +683,7 @@ pub(crate) struct Artwork {
     pub bounds: Field,
     pub image: String,
     pub lines: Vec<PrintedLine>,
+    pub edit_lines: Vec<EditLine>,
 }
 
 impl Artwork {
@@ -627,9 +691,18 @@ impl Artwork {
         field: &Field,
         row: &Row,
         serial: &str,
-        index: usize,
+        _index: usize,
     ) -> Result<Self, String> {
-        let mut art = Self::unrotated(field, row, serial, index)?;
+        Self::render(field, row, serial, false)
+    }
+
+    pub(crate) fn render(
+        field: &Field,
+        row: &Row,
+        serial: &str,
+        editing: bool,
+    ) -> Result<Self, String> {
+        let mut art = Self::unrotated(field, row, serial, editing)?;
         if art.image.is_empty() {
             return Ok(art);
         }
@@ -649,6 +722,10 @@ impl Artwork {
             };
             art.bounds.x = centered(field.x, old_w, w)?;
             art.bounds.y = centered(field.y, old_h, h)?;
+            for line in &mut art.edit_lines {
+                line.rect[0] = line.rect[0].saturating_add(art.bounds.x - field.x);
+                line.rect[1] = line.rect[1].saturating_add(art.bounds.y - field.y);
+            }
         }
         let transform = match field.rotation {
             0 => return Ok(art),
@@ -662,48 +739,12 @@ impl Artwork {
         Ok(art)
     }
 
-    fn fitted_line(
-        field: &Field,
-        value: &str,
-        width: u32,
-        height: u32,
-        cap: u32,
-        index: usize,
-    ) -> Result<Self, String> {
-        let font = field.font_family.as_deref();
-        let size = crate::text_layout::fit_size(value, cap, font, |size| {
-            let (w, h) = measure_text(value, size, font)?;
-            Ok((w <= width && h <= height).then_some(()))
-        })?
-        .map_or(1, |(size, ())| size);
-        let mut line = field.clone();
-        line.detail_fields.clear();
-        line.auto_size = false;
-        line.text = "{line}".into();
-        line.font_size = Some(size);
-        let row = Row::from([("line".into(), value.into())]);
-        let mut art = Self::unrotated(&line, &row, "", index)?;
-        // Even a line longer than the paper at one dot must stay inside its region.
-        if art.bounds.w > width || art.bounds.h > height {
-            let (w, h) = (art.bounds.w, art.bounds.h);
-            let scale = (width as f64 / w as f64).min(height as f64 / h as f64);
-            art.bounds.w = ((w as f64 * scale) as u32).max(1);
-            art.bounds.h = ((h as f64 * scale) as u32).max(1);
-            art.image = format!(
-                "<svg width='{}' height='{}' viewBox='0 0 {w} {h}'>{}</svg>",
-                art.bounds.w, art.bounds.h, art.image
-            );
-        }
-        art.bounds.text = value.to_owned();
-        Ok(art)
-    }
-
-    fn centered_lines(
+    fn fitted_lines(
         field: &Field,
         row: &Row,
         title: &str,
-        index: usize,
-    ) -> Result<Vec<CenteredLine>, String> {
+        editing: bool,
+    ) -> Result<Vec<(InkLine, bool, u32)>, String> {
         if title.trim().is_empty() {
             return Err("请填写主文字。".into());
         }
@@ -726,120 +767,154 @@ impl Artwork {
             }
         };
         let (width, height) = (inset(field.w), inset(field.h));
-        let heading = if detail.is_empty() {
-            None
-        } else {
-            Some(Self::fitted_line(
-                field,
-                &detail,
-                width,
-                (height / 3).max(1),
-                (field.text_size() / 2).max(1),
-                index,
-            )?)
-        };
-        let heading_gap = heading.as_ref().map_or(0, |_| (height / 12).max(1));
-        let available = height
-            .saturating_sub(heading.as_ref().map_or(0, |h| h.bounds.h) + heading_gap)
-            .max(1);
+        let font = field.font_family.as_deref();
+        // A missing cap in automatic mode is distinct from a missing fixed size.
+        let cap = field.font_size.unwrap_or(MAX_MEDIA_WIDTH_DOTS);
+        let mut lines = Vec::new();
+        let mut available = height;
+        if !detail.is_empty() {
+            let heading_h = (height / 3).max(1);
+            let size = crate::text_layout::fit_size(&detail, (cap / 2).max(1), font, |size| {
+                let (w, h) = measure_text(&detail, size, font)?;
+                Ok((w <= width && h <= heading_h).then_some(()))
+            })?
+            .map_or(1, |(size, ())| size);
+            let mut heading = InkLine::paint(&detail, size, font, None)?;
+            heading.constrain(width, heading_h);
+            let gap = (height / 12).max(1);
+            available = height.saturating_sub(heading.h + gap).max(1);
+            lines.push((heading, true, gap));
+        }
         let wrap = field.auto_wrap.unwrap_or(true);
         let marks = if wrap {
             crate::breaks::allowed(&field.breaks, title)
         } else {
             Vec::new()
         };
-        let plan = crate::text_layout::fit(
-            title,
-            width,
-            available,
-            field.text_size(),
-            field.font_family.as_deref(),
-            &marks,
-            part || !wrap,
-        )?;
-        let (body, gap) = if let Some(plan) = plan {
-            let body = plan
-                .lines
-                .iter()
-                .map(|line| Self::fitted_line(field, line, width, available, plan.size, index))
-                .collect::<Result<Vec<_>, _>>()?;
-            (body, plan.gap)
+        let plan =
+            crate::text_layout::fit(title, width, available, cap, font, &marks, part || !wrap)?;
+        if let Some(plan) = plan {
+            // The planner returns slices into the original, including duplicate
+            // words. Derive offsets from the slices, never by searching the text.
+            for line in plan.lines {
+                let start = editing.then(|| {
+                    let at = title.substr_range(line).unwrap().start;
+                    title[..at].encode_utf16().count()
+                });
+                let ink = InkLine::paint(line, plan.size, font, start)?;
+                lines.push((ink, false, plan.gap));
+            }
         } else {
-            // Preserve the manual-print behavior for a single very long unbreakable model.
-            let flattened = title.replace('\n', " ");
-            (
-                vec![Self::fitted_line(
-                    field, &flattened, width, available, 1, index,
-                )?],
-                0,
-            )
-        };
-        let n = body.len();
-        let total = body.iter().map(|line| line.bounds.h).sum::<u32>()
-            + gap * n.saturating_sub(1) as u32
-            + heading
-                .as_ref()
-                .map_or(0, |line| line.bounds.h + heading_gap);
-        let mut y = field.h.saturating_sub(total) / 2;
-        let ordered = heading
-            .into_iter()
-            .map(|line| (line, true, heading_gap))
-            .chain(body.into_iter().map(|line| (line, false, gap)));
-        Ok(ordered
-            .map(|(line, heading, gap)| {
-                let bounds = line.bounds;
-                let x = field.w.saturating_sub(bounds.w) / 2;
-                let rect = line_paper_rect(field, x, y, bounds.w, bounds.h);
-                let info = PrintedLine {
-                    size: bounds.text_size(),
-                    text: bounds.text,
-                    font: bounds.font_family,
-                    rect,
-                    heading,
-                };
-                let placed = CenteredLine {
-                    info,
-                    x,
-                    y,
-                    image: line.image,
-                };
-                y += bounds.h + gap;
-                placed
-            })
-            .collect())
+            let mut ink = InkLine::paint(&title.replace('\n', " "), 1, font, editing.then_some(0))?;
+            ink.constrain(width, available);
+            lines.push((ink, false, 0));
+        }
+        Ok(lines)
     }
-    fn centered_text(field: &Field, row: &Row, title: &str, index: usize) -> Result<Self, String> {
-        let lines = Self::centered_lines(field, row, title, index)?;
+
+    fn text(field: &Field, row: &Row, content: &str, editing: bool) -> Result<Self, String> {
+        let fitted = field.fitted_text();
+        let mut bounds = field.clone();
+        let mut lines = if fitted {
+            Self::fitted_lines(field, row, content, editing)?
+        } else {
+            let size = field.text_size();
+            let gap = (size / 7).max(1);
+            let font = field.font_family.as_deref();
+            bounds.font_size = Some(size);
+            let mut lines = Vec::new();
+            let mut started = false;
+            for text in content.lines() {
+                let start = editing.then(|| {
+                    let at = content.substr_range(text).unwrap().start;
+                    content[..at].encode_utf16().count()
+                });
+                let ink = InkLine::paint(text, size, font, start)?;
+                // Leading blank rows use the original line height without gaps.
+                started |= !ink.image.is_empty();
+                lines.push((ink, false, if started { gap } else { 0 }));
+            }
+            bounds.w = lines.iter().map(|(ink, _, _)| ink.w).max().unwrap();
+            lines
+        };
+        if let Some((_, _, gap)) = lines.last_mut() {
+            *gap = 0;
+        }
+        let total = lines.iter().map(|(ink, _, gap)| ink.h + gap).sum::<u32>();
+        if !fitted {
+            bounds.h = total;
+        }
+        let mut y = bounds.h.saturating_sub(total) / 2;
         let mut image = format!(
             "<svg xmlns='http://www.w3.org/2000/svg' width='{}' height='{}'><title>{}</title>",
-            field.w,
-            field.h,
-            xml_text(title)
+            bounds.w,
+            bounds.h,
+            xml_text(content)
         );
-        let mut printed = Vec::with_capacity(lines.len());
-        for line in lines {
-            printed.push(line.info);
-            write!(
-                image,
-                "<g transform='translate({} {})'>{}</g>",
-                line.x, line.y, line.image
-            )
-            .unwrap();
+        let mut printed = Vec::new();
+        let mut edit_lines = Vec::new();
+        for (ink, heading, gap) in lines {
+            let x = bounds.w.saturating_sub(ink.w) / 2;
+            if !ink.image.is_empty() {
+                write!(image, "<g transform='translate({x} {y})'>").unwrap();
+                if fitted {
+                    write!(image, "<title>{}</title>", xml_text(&ink.text)).unwrap();
+                }
+                image.push_str(&ink.image);
+                image.push_str("</g>");
+            }
+            if let Some(start) = ink.start {
+                let rect = if ink.w == 0 {
+                    line_paper_rect(&bounds, 0, y, bounds.w, ink.h)
+                } else {
+                    line_paper_rect(&bounds, x, y, ink.w, ink.h)
+                };
+                edit_lines.push(EditLine {
+                    start,
+                    end: start + ink.carets.len() - 1,
+                    size: ink.size,
+                    rect,
+                    carets: ink.carets,
+                });
+            }
+            if fitted {
+                printed.push(PrintedLine {
+                    size: ink.size,
+                    text: ink.text,
+                    font: bounds.font_family.clone(),
+                    rect: line_paper_rect(&bounds, x, y, ink.w, ink.h),
+                    heading,
+                });
+            }
+            y += ink.h + gap;
+        }
+        if editing && !fitted && content.ends_with('\n') {
+            let end = content.encode_utf16().count();
+            let size = bounds.text_size();
+            edit_lines.push(EditLine {
+                start: end,
+                end,
+                size,
+                rect: line_paper_rect(&bounds, 0, total + (size / 7).max(1), bounds.w, size),
+                carets: vec![0.5],
+            });
         }
         image.push_str("</svg>");
         Ok(Self {
-            bounds: field.clone(),
-            lines: printed,
+            bounds,
             image,
+            lines: printed,
+            edit_lines,
         })
     }
 
-    fn unrotated(field: &Field, row: &Row, serial: &str, index: usize) -> Result<Self, String> {
+    fn unrotated(field: &Field, row: &Row, serial: &str, editing: bool) -> Result<Self, String> {
         if field.kind == Kind::Image {
             let picture = field.picture.as_ref().ok_or("缺少图片数据。")?;
             return Ok(Self {
                 bounds: field.clone(),
                 lines: Vec::new(),
+                edit_lines: Vec::new(),
                 image: picture.svg(field.w, field.h)?,
             });
         }
@@ -875,53 +950,21 @@ impl Artwork {
                     "<rect x='{inset}' y='{inset}' width='{inner_w}' height='{inner_h}' {attrs}/>"
                 )
             };
-            return Ok(Self { bounds:field.clone(), lines:Vec::new(), image:format!("<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}'>{shape}</svg>") });
+            return Ok(Self { bounds:field.clone(), lines:Vec::new(), edit_lines:Vec::new(), image:format!("<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}'>{shape}</svg>") });
         }
         let content = materialize(&field.text, row, serial)?;
         if content.trim().is_empty() && field.detail_fields.is_empty() {
             return Ok(Self {
                 bounds: field.clone(),
                 lines: Vec::new(),
+                edit_lines: Vec::new(),
                 image: String::new(),
             });
-        }
-        if field.fitted_text() {
-            return Self::centered_text(field, row, &content, index);
         }
         let mut image = String::new();
         let bounds = match field.kind {
             Kind::Image | Kind::Line | Kind::Rectangle | Kind::Ellipse => unreachable!(),
-            Kind::Text => {
-                let size = field.text_size();
-                let gap = (size / 7).max(1);
-                let (mut w, mut h) = (0, 0);
-                let mut lines = Vec::new();
-                for line in content.lines() {
-                    if !lines.is_empty() {
-                        h += gap;
-                    }
-                    if line.trim().is_empty() {
-                        h += size;
-                        continue;
-                    }
-                    let ink = crate::thermal_font::shape(line, size, field.font_family.as_deref())?;
-                    let bitmap = crate::picture::monochrome_image(ink.width, ink.height, &ink.ink)?;
-                    lines.push((ink.width, h, bitmap));
-                    w = w.max(ink.width);
-                    h += ink.height;
-                }
-                let mut bounds = field.clone();
-                (bounds.w, bounds.h) = (w, h);
-                bounds.font_size = Some(size);
-                let title = xml_text(&content);
-                write!(image, "<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}'><title>{title}</title>").unwrap();
-                for (width, y, bitmap) in lines {
-                    let x = (w - width) / 2;
-                    write!(image, "<g transform='translate({x} {y})'>{bitmap}</g>").unwrap();
-                }
-                image.push_str("</svg>");
-                bounds
-            }
+            Kind::Text => return Self::text(field, row, &content, editing),
             Kind::Qr | Kind::Barcode => {
                 let symbol = symbol::encode(field.kind, &content)?;
                 let bounds = symbol.layout(field)?;
@@ -945,6 +988,7 @@ impl Artwork {
             bounds,
             image,
             lines: Vec::new(),
+            edit_lines: Vec::new(),
         })
     }
 }
@@ -1244,6 +1288,108 @@ mod tests {
             .unwrap()
             .image
             .is_empty());
+    }
+
+    #[test]
+    fn uncapped_text_grows_and_shrinks_in_its_box_without_changing_the_value() {
+        let mut field = Template::example().elements.remove(0);
+        field.text = "{型号}".into();
+        field.auto_size = true;
+        field.font_size = None;
+        field.auto_wrap = Some(false);
+        field.w = 213;
+        field.h = 112;
+        let size = |f: &Field, value: &str| {
+            let row = Row::from([("型号".into(), value.into())]);
+            let art = Artwork::new(f, &row, "", 0).unwrap();
+            let line = &art.lines[0];
+            assert_eq!(line.text, value);
+            assert!(line.rect[2] <= i64::from(f.w) && line.rect[3] <= i64::from(f.h));
+            assert!(art.edit_lines.is_empty());
+            line.size
+        };
+        let roomy = size(&field, "SS8050");
+        assert!(roomy > 32);
+        let long = size(&field, "TLV75533PDBVR");
+        assert!(long < roomy);
+        field.w /= 2;
+        assert!(size(&field, "SS8050") < roomy);
+        field.w = 213;
+        field.h /= 4;
+        assert!(size(&field, "SS8050") < roomy);
+        field.h = 112;
+        field.font_size = Some(12);
+        assert_eq!(size(&field, "SS8050"), 12);
+        field.font_size = None;
+        assert_eq!(size(&field, "SS8050"), roomy);
+    }
+
+    #[test]
+    fn inline_mapping_distinguishes_repeated_wrapped_values_and_skips_the_heading() {
+        let mut f = Template::example().elements.remove(0);
+        f.text = "{型号}".into();
+        f.detail_fields = vec!["品牌".into()];
+        f.font_size = Some(24);
+        f.w = 96;
+        f.h = 160;
+        f.breaks.insert("1234512345".into(), vec![5]);
+        let row = Row::from([
+            ("型号".into(), "1234512345".into()),
+            ("品牌".into(), "TI".into()),
+        ]);
+        for angle in [0, 90, 180, 270] {
+            f.rotation = angle;
+            let art = Artwork::render(&f, &row, "", true).unwrap();
+            let original = Artwork::new(&f, &row, "", 0).unwrap();
+            assert_eq!(art.image, original.image);
+            assert!(art.lines[0].heading);
+            assert_eq!(art.edit_lines.len(), 2);
+            for (n, line) in art.edit_lines.iter().enumerate() {
+                assert_eq!((line.start, line.end), (n * 5, n * 5 + 5));
+                assert_eq!(line.rect, art.lines[n + 1].rect);
+                assert_eq!(line.carets.len(), 6);
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_caret_does_not_shift_fixed_ink() {
+        let mut field = Template::example().elements.remove(0);
+        field.center_anchor = true;
+        field.font_size = Some(16);
+        field.rotation = 90;
+        field.text = "SS8050".into();
+        let single = Artwork::render(&field, &Row::new(), "", true).unwrap();
+        field.text.push('\n');
+        let next = Artwork::render(&field, &Row::new(), "", true).unwrap();
+        assert_eq!(single.edit_lines[0].rect, next.edit_lines[0].rect);
+        assert_eq!(
+            crate::raster::ink_mask(&single.image).unwrap(),
+            crate::raster::ink_mask(&next.image).unwrap()
+        );
+        assert!(next.edit_lines[1].rect[0] < next.bounds.x);
+    }
+
+    #[test]
+    fn inline_mapping_preserves_blank_lines_and_original_utf16_offsets() {
+        let mut f = Template::example().elements.remove(0);
+        f.text = "稳A\n\n稳A\n".into();
+        f.w = 126;
+        f.h = 96;
+        f.font_size = Some(16);
+        f.center_anchor = true;
+        for fitted in [false, true] {
+            f.auto_size = fitted;
+            let art = Artwork::render(&f, &Row::new(), "", true).unwrap();
+            let lines = &art.edit_lines;
+            let spans: Vec<_> = lines.iter().map(|l| (l.start, l.end)).collect();
+            assert_eq!(spans, [(0, 2), (3, 3), (4, 6), (7, 7)]);
+            assert_eq!(lines[1].carets, [0.5]);
+            assert_eq!(lines[3].carets, [0.5]);
+            assert!(lines
+                .windows(2)
+                .all(|pair| pair[0].rect[1] < pair[1].rect[1]));
+        }
     }
 
     #[test]

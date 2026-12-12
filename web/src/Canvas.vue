@@ -4,13 +4,16 @@ import {
   nextTick,
   onMounted,
   onUnmounted,
+  onBeforeUnmount,
   ref,
   shallowRef,
   watch,
 } from "vue";
 import { useViewport, type Point } from "./useViewport";
 import type { Obj } from "./api";
-import { binding, newField, tools, contentHints as hints } from "./tools";
+import { useInlineText } from "./useInlineText";
+import type { PreviewDraft } from "./usePreview";
+import { newField, tools, contentHints as hints } from "./tools";
 import {
   bounds,
   fieldBox,
@@ -38,6 +41,8 @@ const p = defineProps<{
   mismatch: boolean;
   values: Obj;
   pending: boolean;
+  pageIndex: number;
+  previewError?: string;
   snap?: boolean;
 }>();
 const emit = defineEmits<{
@@ -47,6 +52,7 @@ const emit = defineEmits<{
   change: [changes: { i: number; patch: Obj }[]];
   insert: [kind: string, x: number, y: number];
   text: [i: number, value: string];
+  preview: [edit?: PreviewDraft];
   rotate: [];
   drawLine: [field: Obj];
 }>();
@@ -163,100 +169,107 @@ function empty(l: Layer) {
     hints[l.field.kind] && !l.field.text && (!p.focus || p.selected !== l.i)
   );
 }
-const inline = ref<{ i: number; id: string; value: string; initial: string }>();
-const input = ref<HTMLTextAreaElement>();
-const editorBox = computed(() => {
-  const b = inline.value && shown.value[inline.value.i]?.box;
-  if (!b) return {};
-  const fontSize = Math.max(
-    16,
-    Math.min(
-      44,
-      (shown.value[inline.value!.i].field.font_size || 12) * scale.value,
-    ),
-  );
-  const lines = inline.value!.value.split("\n");
-  const w = Math.min(
-    viewport.value.w - ruler - 8,
-    Math.max(
-      128,
-      b.w * scale.value + 12,
-      lines.reduce(
-        (n, t) =>
-          Math.max(
-            n,
-            [...t].reduce(
-              (len, c) => len + (c.charCodeAt(0) > 127 ? 1 : 0.62),
-              0,
-            ) *
-              fontSize +
-              32,
-          ),
-        0,
-      ),
-    ),
-  );
-  const h = Math.min(
-    viewport.value.h - ruler - 8,
-    lines.length * fontSize * 1.3 + 12,
-  );
-  const center = screen({ x: b.x + b.w / 2, y: b.y + b.h / 2 });
+const {
+  inline,
+  input,
+  expression,
+  composing,
+  caret,
+  ranges,
+  syncSelection,
+  editText,
+  discardText,
+  finishText,
+  type,
+  startSelection,
+  moveSelection,
+  endSelection,
+} = useInlineText(
+  p,
+  view,
+  surface,
+  (edit) => emit("preview", edit),
+  (i, value) => emit("text", i, value),
+);
+const resizeText = shallowRef<Layer>();
+const textBox = computed(() =>
+  inline.value ? layers.value[inline.value.i]?.box : resizeText.value?.box,
+);
+const resizeInfo = computed(() => {
+  const id = resizeText.value?.field.id;
+  const lines: Obj[] = id ? (resolved.value.get(id)?.lines ?? []) : [];
+  const body = lines.filter((line) => !line.heading);
+  if (body.length) return body[0].size + " 点 · " + body.length + " 行";
+  return "—";
+});
+const updating = ref(false);
+watch(
+  () => p.pending,
+  (waiting, _, cleanup) => {
+    updating.value = false;
+    if (waiting) {
+      const timer = setTimeout(() => (updating.value = true), 240);
+      cleanup(() => clearTimeout(timer));
+    }
+  },
+);
+
+// Keep native input anchored at the insertion point for the IME. Expressions
+// have no one-to-one relation to the printed text and get a visible source bar.
+const inputStyle = computed(() => {
+  const point = caret.value;
+  const b = textBox.value;
+  const pos = point
+    ? screen({ x: point.x1, y: point.y1 })
+    : screen(b ? { x: b.x + b.w / 2, y: b.y + b.h / 2 } : { x: 0, y: 0 });
   return {
-    width: w + "px",
-    height: h + "px",
-    fontSize: fontSize + "px",
+    left: Math.max(ruler, Math.min(pos.x, viewport.value.w - 4)) + "px",
+    top: Math.max(ruler, Math.min(pos.y, viewport.value.h - 22)) + "px",
+  };
+});
+const floating = computed(() => {
+  const b = textBox.value;
+  if (!b) return {};
+  const pos = screen(b);
+  const maxWidth = viewport.value.w - ruler - 8;
+  const width = Math.min(
+    maxWidth,
+    expression.value ? Math.max(244, b.w * scale.value) : 132,
+  );
+  const height = expression.value ? 50 : 30;
+  const above = pos.y - height - 8;
+  return {
+    width: width + "px",
     left:
       Math.max(
         ruler + 4,
-        Math.min(center.x - w / 2, viewport.value.w - w - 4),
+        Math.min(
+          pos.x + (b.w * scale.value - width) / 2,
+          viewport.value.w - width - 4,
+        ),
       ) + "px",
     top:
       Math.max(
         ruler + 4,
-        Math.min(center.y - h / 2, viewport.value.h - h - 4),
+        Math.min(
+          viewport.value.h - height - 4,
+          above > ruler ? above : pos.y + b.h * scale.value + 8,
+        ),
       ) + "px",
-    paddingTop: Math.max(4, (h - lines.length * fontSize * 1.3) / 2 - 1) + "px",
   };
 });
-async function editText(i: number) {
-  const f = p.template.elements[i];
-  if (f?.kind !== "Text") return;
-  const key = binding(f);
-  const value = key ? String(p.values[key] ?? "") : f.text;
-  inline.value = { i, id: f.id, value, initial: value };
-  await nextTick();
-  input.value?.focus({ preventScroll: true });
-  input.value?.select();
-}
-function finishText() {
-  const edit = inline.value;
-  inline.value = undefined;
-  if (
-    edit &&
-    edit.initial !== edit.value &&
-    p.template.elements[edit.i]?.id === edit.id
-  )
-    emit("text", edit.i, edit.value);
-}
-function type(e: KeyboardEvent) {
-  if (e.isComposing) return;
-  if (e.key === "Escape" || (e.key === "Enter" && !e.shiftKey)) {
-    e.preventDefault();
-    if (e.key === "Escape") inline.value = undefined;
-    else finishText();
-    surface.value?.focus({ preventScroll: true });
-  }
-}
 function doubleClick(e: MouseEvent) {
-  if (p.selected < 0 || armed.value || space.value) return;
+  if (inline.value || p.selected < 0 || armed.value || space.value) return;
   const { x, y } = dots(e);
   const b = single.value?.box;
   if (b && x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h)
     editText(p.selected);
 }
-// Keep moved layers under the pointer while the server renders the committed sheet.
+
+// Reposition images locally on move. Text resizing must always use a real
+// raster: scaling the old image changes the glyphs and misrepresents wrapping.
 const temporary = computed(
-  () => !!(draft.value.length || inline.value || drawing.value || p.pending),
+  () => !!(drawing.value || (draft.value.length && !resizeText.value)),
 );
 
 type Gesture = {
@@ -274,6 +287,8 @@ type Gesture = {
 let gesture: Gesture | undefined;
 function begin(e: PointerEvent, i = -1, handle?: string) {
   if (gesture || ![0, 1].includes(e.button)) return;
+  if (inline.value && i === inline.value.i && startSelection(e, dots(e)))
+    return;
   e.preventDefault();
   surface.value!.focus({ preventScroll: true });
   const action =
@@ -323,6 +338,7 @@ function begin(e: PointerEvent, i = -1, handle?: string) {
   surface.value!.setPointerCapture(e.pointerId);
 }
 function move(e: PointerEvent) {
+  if (inline.value) return moveSelection(e, dots(e));
   const g = gesture;
   if (!g || e.pointerId !== g.pointer) return;
   const q = pointer(e);
@@ -360,7 +376,13 @@ function move(e: PointerEvent) {
       );
       const result = { ...l, field, box };
       if (g.action === "line") drawing.value = result;
-      else draft.value = [result];
+      else {
+        draft.value = [result];
+        if (field.kind === "Text") {
+          resizeText.value = result;
+          emit("preview", { id: field.id, field });
+        }
+      }
       return;
     }
     case "move": {
@@ -386,6 +408,11 @@ function move(e: PointerEvent) {
   }
 }
 function clearGesture() {
+  if (resizeText.value) {
+    resizeText.value = undefined;
+    draft.value = [];
+    emit("preview", undefined);
+  }
   if (gesture && surface.value?.hasPointerCapture(gesture.pointer))
     surface.value.releasePointerCapture(gesture.pointer);
   gesture = undefined;
@@ -395,6 +422,7 @@ function clearGesture() {
   panning.value = false;
 }
 function finish(e: PointerEvent) {
+  if (inline.value) return endSelection();
   const g = gesture;
   if (!g || g.pointer !== e.pointerId) return;
   move(e);
@@ -431,7 +459,7 @@ function cancel() {
   if (gesture) draft.value = [];
   clearGesture();
   armed.value = false;
-  inline.value = undefined;
+  discardText();
   return active;
 }
 function armLine() {
@@ -478,11 +506,13 @@ onMounted(() => {
   window.addEventListener("keyup", release);
   window.addEventListener("blur", loseFocus);
 });
+onBeforeUnmount(cancel);
 onUnmounted(() => {
   window.removeEventListener("keydown", key, true);
   window.removeEventListener("keyup", release);
   window.removeEventListener("blur", loseFocus);
 });
+watch(() => p.pageIndex, cancel);
 watch([() => p.template.id, () => p.turns, () => p.template.media.id], () => {
   cancel();
   draft.value = [];
@@ -494,7 +524,8 @@ watch(
     if (!pending && !gesture) draft.value = [];
   },
 );
-defineExpose({ editText, finishText, cancel, armLine, fitPage });
+const textDirty = computed(() => inline.value?.initial !== inline.value?.value);
+defineExpose({ editText, finishText, textDirty, cancel, armLine, fitPage });
 </script>
 <template>
   <div class="canvas">
@@ -507,7 +538,7 @@ defineExpose({ editText, finishText, cancel, armLine, fitPage });
         @pointerdown="begin($event)"
         @pointermove="move"
         @pointerup="finish"
-        @pointercancel="cancel"
+        @pointercancel="inline ? endSelection() : cancel()"
         @dblclick="doubleClick"
         @wheel.prevent.stop="!gesture && wheel($event)"
         @dragover.prevent
@@ -550,7 +581,7 @@ defineExpose({ editText, finishText, cancel, armLine, fitPage });
                   stroke-linecap="square"
                 />
                 <image
-                  v-else-if="l.item?.image && l.field.id !== inline?.id"
+                  v-else-if="l.item?.image"
                   :transform="turn"
                   v-bind="bitmapRect(l)"
                   :href="l.item.image"
@@ -603,7 +634,11 @@ defineExpose({ editText, finishText, cancel, armLine, fitPage });
             >
               {{ hints[l.field.kind] }}
             </text>
-            <g class="hit" @pointerdown.stop="begin($event, l.i)">
+            <g
+              class="hit"
+              :class="{ editing: l.field.id === inline?.id }"
+              @pointerdown.stop="begin($event, l.i)"
+            >
               <line
                 v-if="l.field.kind === 'Line'"
                 v-bind="lineEnds(l.field, l.box, view)"
@@ -640,6 +675,23 @@ defineExpose({ editText, finishText, cancel, armLine, fitPage });
                 :height="l.box.h"
               />
             </g>
+          </g>
+          <g v-if="inline && !expression" pointer-events="none">
+            <rect
+              v-for="(r, i) in ranges"
+              :key="i"
+              class="text-selection"
+              :x="r.x"
+              :y="r.y"
+              :width="r.w"
+              :height="r.h"
+            />
+            <line
+              v-if="caret && !ranges.length"
+              :key="caret.x1 + ',' + caret.y1"
+              class="text-caret"
+              v-bind="caret"
+            />
           </g>
           <template v-if="!inline">
             <rect
@@ -789,17 +841,36 @@ defineExpose({ editText, finishText, cancel, armLine, fitPage });
           <text class="unit-text" x="11" y="15" font-size="11">mm</text>
         </g>
       </svg>
-      <textarea
+      <div
         v-if="inline"
-        ref="input"
-        aria-label="画布文字"
-        v-model="inline.value"
-        :style="editorBox"
-        wrap="off"
-        spellcheck="false"
-        @keydown.stop="type"
-        @blur="finishText"
-      />
+        :class="expression ? 'source-bar' : 'ime-anchor'"
+        :style="expression ? floating : inputStyle"
+      >
+        <span v-if="expression">表达式</span>
+        <textarea
+          ref="input"
+          aria-label="画布文字"
+          v-model="inline.value"
+          wrap="off"
+          spellcheck="false"
+          autocomplete="off"
+          autocapitalize="off"
+          @keydown.stop="type"
+          @keyup="syncSelection"
+          @input="syncSelection"
+          @select="syncSelection"
+          @compositionupdate="composing = $event.data"
+          @compositionend="composing = ''"
+          @blur="finishText"
+        />
+        <span v-if="composing && !expression" class="composition">{{
+          composing
+        }}</span>
+      </div>
+      <output v-if="resizeText" class="size-hint" :style="floating">
+        {{ previewError ? "预览未更新" : updating ? "更新中…" : resizeInfo }}
+      </output>
+      <span v-else-if="updating" class="updating" role="status">更新中…</span>
     </div>
     <div class="canvas-actions">
       <button aria-label="缩小" title="缩小" @click="magnify(1 / 1.2)">
@@ -949,18 +1020,92 @@ image {
   fill: #44546b;
   pointer-events: none;
 }
-textarea {
+.ime-anchor,
+.source-bar,
+.size-hint,
+.updating {
   position: absolute;
-  font-family: ui-monospace, monospace;
-  text-align: center;
-  border: 1.5px solid #1d4ed8;
-  padding: 4px 5px;
-  resize: none;
-  line-height: 1.3;
-  border-radius: 3px;
-  color: #111;
-  overflow: auto;
-  outline: none !important;
+}
+.ime-anchor,
+.size-hint,
+.updating {
+  pointer-events: none;
+}
+.ime-anchor textarea {
+  position: absolute;
+  width: 2px;
+  height: 20px;
+  overflow: hidden;
+  border: 0;
+  padding: 0;
+  opacity: 0;
+  font-size: 16px;
+}
+.source-bar,
+.composition,
+.size-hint,
+.updating {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  background: white;
+  border: 1px solid #bed0e8;
+  color: #17468f;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.source-bar {
+  height: 50px;
+}
+.source-bar textarea {
+  flex: 1;
+  height: 40px;
+  padding: 3px;
+  color: #1f2937;
+  font-size: 14px;
+  border: none;
+}
+.source-bar textarea:focus-visible {
+  outline: none;
+}
+.source-bar:focus-within {
+  border-color: #1d4ed8;
+}
+.composition {
+  position: absolute;
+  bottom: 2px;
+}
+.updating {
+  right: 8px;
+  bottom: 8px;
+}
+.hit.editing {
+  cursor: text;
+}
+.hit.editing:hover .hover {
+  stroke: none;
+}
+.text-selection {
+  fill: #2563eb;
+  opacity: 0.25;
+}
+.text-caret {
+  stroke: #1550c4;
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .text-caret {
+    animation: blink 1.1s steps(1) infinite;
+  }
+  @keyframes blink {
+    55% {
+      opacity: 0;
+    }
+  }
 }
 .canvas-actions {
   display: flex;

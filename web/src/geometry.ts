@@ -47,7 +47,7 @@ export function fieldBox(f: Obj, v: View, resolved?: Obj): Rect {
     ["Text", "Qr", "Barcode"].includes(f.kind) &&
     !f.auto_size &&
     !f.detail_fields?.length &&
-    f.text &&
+    (f.text || (f.kind === "Text" && resolved?.text)) &&
     resolved;
   let { w, h } = measured || f;
   // Module counts only change with contents. Let a fresh module size or

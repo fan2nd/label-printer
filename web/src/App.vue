@@ -32,6 +32,7 @@ import {
 import Center from "./Center.vue";
 import Canvas from "./Canvas.vue";
 import { useEditor } from "./editor";
+import { usePreview } from "./usePreview";
 import { tools, actions, icons, iconField, binding, newField } from "./tools";
 import { place, paperArea } from "./geometry";
 import ElementPanel from "./ElementPanel.vue";
@@ -50,8 +51,6 @@ const t = ref<Obj>(),
   seq = ref({ start: 1, step: 1, pad: 4 });
 const rows = ref<Obj[]>([{}]),
   art = ref<Obj>(),
-  renderError = ref(""),
-  pending = ref(false),
   focus = ref(false),
   panel = ref<InstanceType<typeof ElementPanel>>(),
   file = ref<HTMLInputElement>(),
@@ -99,6 +98,7 @@ const editor = useEditor(
   margins,
   center,
   model,
+  () => !!canvas.value?.textDirty,
 );
 const {
   view,
@@ -204,16 +204,20 @@ function clearOutside() {
   t.value!.elements = elements.value.filter((f) => !outside.has(f.id));
   select([]);
 }
-function ensurePreview() {
-  if (pending.value || !art.value)
-    throw Error(renderError.value || "正在更新预览，请稍候");
-}
-function exportImage() {
-  ensurePreview();
+async function exportImage() {
+  canvas.value?.finishText();
+  await ready();
   download(art.value!.image, t.value!.name + ".png");
 }
 function displayLayer(f: Obj) {
   const key = binding(f);
+  const edit = previewDraft.value;
+  if (
+    edit &&
+    "value" in edit &&
+    (edit.id === f.id || (key && key === binding(current.value)))
+  )
+    return edit.value || tools[f.kind][0];
   return (key ? row.value[key] : f.text) || tools[f.kind][0];
 }
 function setArea(value: Obj) {
@@ -331,7 +335,14 @@ function target(id: string) {
   if (s && s.media.id !== t.value?.media.id) chooseStock(s);
 }
 function autoTarget() {
-  if (!cat.value || device.value || dirty.value || manualTarget) return;
+  if (
+    !cat.value ||
+    device.value ||
+    dirty.value ||
+    manualTarget ||
+    previewDraft.value
+  )
+    return;
   const list = devices.value.filter((m) => m.online);
   if (list.length === 1) target(list[0].id);
 }
@@ -387,31 +398,14 @@ const layout = computed(() => ({
   index: page.value,
   sequence: seq.value,
 }));
-let version = 0;
-watch(
-  [layout, viewRevision],
-  (_, __, cleanup) => {
-    if (!t.value) return;
-    const n = ++version;
-    pending.value = true;
-    renderError.value = "";
-    const timer = setTimeout(async () => {
-      try {
-        const v = await api("preview", layout.value);
-        if (version === n) art.value = v;
-      } catch (e) {
-        if (n === version) {
-          art.value = undefined;
-          renderError.value = (e as Error).message;
-        }
-      } finally {
-        if (version === n) pending.value = false;
-      }
-    }, 65);
-    cleanup(() => clearTimeout(timer));
-  },
-  { deep: true, flush: "sync" },
-);
+const {
+  draft: previewDraft,
+  pending,
+  error: renderError,
+  refresh,
+  ensurePreview,
+  ready,
+} = usePreview(layout, viewRevision, art);
 watch(total, (n) => {
   if (page.value >= n) page.value = Math.max(0, n - 1);
 });
@@ -568,6 +562,7 @@ async function save(copy = false) {
   }
 }
 async function exportTemplate() {
+  canvas.value?.finishText();
   const v = await api("export", { template: t.value });
   download(
     "data:application/json;charset=utf-8," +
@@ -632,25 +627,15 @@ async function applyMap() {
 async function send(batch: boolean, confirmed = false) {
   if (busy.value || preparing.value) return;
   canvas.value?.finishText();
-  const request = version,
-    target = device.value,
+  const target = device.value,
     link = transport.value,
     quantity = copies.value,
     stockId = machine.value?.media;
   preparing.value = true;
   try {
-    if (pending.value)
-      await new Promise<void>((resolve) => {
-        const stop = watch(pending, (waiting) => {
-          if (!waiting) {
-            stop();
-            resolve();
-          }
-        });
-      });
+    await ready();
     if (center.value || (confirmed && !confirmDialog.value?.open)) return;
     if (
-      request !== version ||
       target !== device.value ||
       link !== transport.value ||
       quantity !== copies.value ||
@@ -739,7 +724,7 @@ function keyboard(e: KeyboardEvent) {
 const feedback = computed(() =>
   !online.value
     ? "连接中断，正在重连"
-    : renderError.value ||
+    : (renderError.value && "预览未更新 · " + renderError.value) ||
       (busy.value
         ? "正在提交…"
         : preparing.value
@@ -990,7 +975,10 @@ const draftName = computed(() =>
                 @dragover.prevent
                 @drop.prevent="dropLayer(i)"
               >
-                <button :title="displayLayer(f)" @click="selectLayer(i, $event)">
+                <button
+                  :title="displayLayer(f)"
+                  @click="selectLayer(i, $event)"
+                >
                   <svg viewBox="0 0 24 24"><path :d="tools[f.kind][1]" /></svg>
                   {{ displayLayer(f) }}
                 </button>
@@ -1001,7 +989,11 @@ const draftName = computed(() =>
                 >
                   ↑
                 </button>
-                <button v-if="i > 0" aria-label="下移" @click="reorder(i, i - 1)">
+                <button
+                  v-if="i > 0"
+                  aria-label="下移"
+                  @click="reorder(i, i - 1)"
+                >
                   ↓
                 </button>
                 <button aria-label="移除" @click="remove(i)">×</button>
@@ -1058,10 +1050,13 @@ const draftName = computed(() =>
             <span v-if="feedback" :class="{ warn: renderError || !online }">{{
               feedback
             }}</span>
+            <button v-if="renderError" @pointerdown.prevent @click="refresh">
+              重试
+            </button>
             <span v-if="warning" class="warn">内容超出安全边界</span>
             <button
               v-if="art?.items.some((i: Obj) => i.outside)"
-              :disabled="pending"
+              :disabled="pending || !!renderError"
               @click="clearOutside"
             >
               清除超范围元素
@@ -1102,6 +1097,9 @@ const draftName = computed(() =>
             :guide="guide"
             :show-area="showArea"
             :values="row"
+            :page-index="page"
+            :preview-error="renderError"
+            @preview="previewDraft = $event"
             :pending="pending"
             :snap="snap"
             @pick="pick"
@@ -1135,6 +1133,9 @@ const draftName = computed(() =>
             v-else
             ref="panel"
             :editor="editor"
+            :batch="rows.length > 1"
+            :draft="previewDraft"
+            :preview-error="renderError"
             :pending="pending"
             :turns="turns"
             v-model:focus="focus"

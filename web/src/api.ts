@@ -10,11 +10,16 @@ export function uuid() {
       ([4, 6, 8, 10].includes(i) ? "-" : "") + n.toString(16).padStart(2, "0"),
   ).join("");
 }
-export async function api<T = any>(method: string, data: Obj = {}): Promise<T> {
+export async function api<T = any>(
+  method: string,
+  data: Obj = {},
+  signal?: AbortSignal,
+): Promise<T> {
   const r = await fetch("/api/" + method, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
+    signal,
   }).catch(() => {
     throw Error("无法连接打印中心，请检查网络后重试");
   });
