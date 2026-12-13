@@ -72,6 +72,7 @@ export function useHistory(
     const layout = JSON.parse(entry.state.template);
     // Saving a copy may have assigned a new UUID. Undo stays in that document.
     layout.id = t.value!.id;
+    layout.name = t.value!.name;
     t.value = layout;
     rows.value = doc.rows;
     count.value = doc.count;

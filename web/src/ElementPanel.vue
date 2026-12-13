@@ -92,7 +92,12 @@ const headingSize = computed(() => lines.value.find((l) => l.heading)?.size);
 const fixedSize = computed(
   () => current.value.font_size ?? currentItem.value?.field.font_size ?? 12,
 );
-const coords = ["x", "y", "w", "h"] as const;
+const positionOnly = computed(() =>
+  current.value?.kind === "Line" || (current.value?.kind === "Text" && !fitted.value),
+);
+const coords = computed(() =>
+  positionOnly.value ? (["x", "y"] as const) : (["x", "y", "w", "h"] as const),
+);
 const rotated = computed(
   () => ((current.value?.rotation || 0) + 90 * props.turns) % 360,
 );
@@ -392,7 +397,7 @@ async function applyBreaks(remember: boolean) {
     </section>
     <section class="property-block">
       <div class="row">
-        <strong>位置与尺寸</strong
+        <strong>{{ positionOnly ? "位置" : fitted ? "位置与文字框" : "位置与尺寸" }}</strong
         ><select aria-label="显示单位" v-model="unit">
           <option>mm</option>
           <option>点</option>
@@ -405,10 +410,6 @@ async function applyBreaks(remember: boolean) {
             type="number"
             :step="unit === 'mm' ? 0.1 : 1"
             :value="+(shownRect[k] * scale).toFixed(2)"
-            :readonly="
-              i > 1 &&
-              ((current.kind === 'Text' && !fitted) || current.kind === 'Line')
-            "
             @change="position(k, $event)"
         /></label>
       </div>

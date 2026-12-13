@@ -39,9 +39,11 @@ import ElementPanel from "./ElementPanel.vue";
 import StockPanel from "./StockPanel.vue";
 useLive();
 const center = ref(false),
+  centerJob = ref(""),
   pane = ref("画布"),
   model = ref("P2"),
   device = ref("");
+const newTemplateId = ref("");
 const t = ref<Obj>(),
   turns = ref(0),
   margins = ref([1, 1, 1, 1]),
@@ -86,6 +88,18 @@ const job = computed(() =>
   total = computed(() =>
     rows.value.length > 1 ? rows.value.length : count.value,
   );
+const validRecords = computed(() =>
+  Number.isInteger(total.value) && total.value >= 1 && total.value <= cat.value!.limit,
+);
+const maxCopies = computed(() =>
+  validRecords.value ? Math.floor(cat.value!.limit / total.value) : 1,
+);
+const validCopies = computed(() =>
+  Number.isInteger(copies.value) && copies.value >= 1 && copies.value <= maxCopies.value,
+);
+const batchSize = computed(() =>
+  validRecords.value && validCopies.value ? total.value * copies.value : undefined,
+);
 const canvas = ref<InstanceType<typeof Canvas>>();
 const editor = useEditor(
   t,
@@ -125,7 +139,17 @@ const guide = ref(true),
 const openDialog = ref<HTMLDialogElement>(),
   fileMenu = ref<HTMLDetailsElement>(),
   extraDialog = ref<HTMLDialogElement>();
-const actionLabels = ["新建", "打开", "保存", "撤销", "重做", "复制", "删除"];
+const toolbarWidth = ref(window.innerWidth);
+function updateToolbarWidth() {
+  toolbarWidth.value = window.innerWidth;
+}
+onMounted(() => window.addEventListener("resize", updateToolbarWidth));
+onUnmounted(() => window.removeEventListener("resize", updateToolbarWidth));
+const editActions = computed(() => [
+  { label: "撤销", disabled: !canUndo.value, run: () => history.restore() },
+  { label: "重做", disabled: !canRedo.value, run: () => history.restore(true) },
+  { label: "复制", disabled: !current.value, run: () => duplicate() },
+]);
 const tabLayer = ref("图层"),
   layerFrom = ref(-1);
 const saving = ref(false),
@@ -164,14 +188,6 @@ function fileAction(action: string) {
       return openDialog.value?.showModal();
     case "保存":
       return save();
-    case "撤销":
-      return history.restore();
-    case "重做":
-      return history.restore(true);
-    case "复制":
-      return duplicate();
-    case "删除":
-      return remove();
     case "另存为":
       return save(true);
     case "导入模板":
@@ -313,6 +329,7 @@ function chooseStock(s: Obj | undefined) {
     elements: t.value?.elements ?? [],
     area: { kind: "full" },
   };
+  newTemplateId.value = t.value.id;
   turns.value = s.turns;
   margins.value = [...s.margins];
 
@@ -414,7 +431,6 @@ const extras = ref(""),
 function finishInsert(list: Obj[]) {
   addFields(list);
   pane.value = "画布";
-  tabLayer.value = "图层";
   extraDialog.value?.close();
 }
 function insert(kind: string, x?: number, y?: number) {
@@ -530,6 +546,24 @@ function useTemplate(v: Obj) {
 const isSavedTemplate = computed(() =>
   cat.value?.templates.some((s: Obj) => s.id === t.value?.id),
 );
+const templateTitle = computed(() =>
+  isSavedTemplate.value || t.value?.id !== newTemplateId.value ? t.value?.name : "",
+);
+const templateActions = ["新建", "打开", "保存", "另存为"];
+const transferActions = ["导入模板", "导出模板", "导出点阵"];
+const fileGroups = computed(() => {
+  const compact = toolbarWidth.value <= 760;
+  const wide = toolbarWidth.value > 960;
+  const remove = isSavedTemplate.value ? ["删除模板"] : [];
+  return {
+    header: compact ? [] : wide ? [...templateActions, ...remove] : templateActions,
+    toolbar: wide ? transferActions : [],
+    menu: wide ? [] : [...(compact ? templateActions : []), ...transferActions, ...remove],
+  };
+});
+function fileDisabled(op: string) {
+  return saving.value && (op === "保存" || op === "另存为");
+}
 async function save(copy = false) {
   if (saving.value) return;
   canvas.value?.finishText();
@@ -656,12 +690,10 @@ async function sendReviewed(batch: boolean, confirmed: boolean) {
   if (!online.value) throw Error("打印中心已断开，恢复后再提交");
   ensurePreview();
   if (!t.value!.elements.length) throw Error("请先添加标签内容");
-  if (
-    !Number.isInteger(total.value) ||
-    total.value < 1 ||
-    total.value > cat.value!.limit
-  )
+  if (!validRecords.value)
     throw Error("记录数须为 1 至 " + cat.value!.limit);
+  if (batch && !validCopies.value)
+    throw Error("份数须为 1 至 " + maxCopies.value);
   const m = machine.value;
   if (!m) {
     confirmDialog.value?.close();
@@ -678,7 +710,7 @@ async function sendReviewed(batch: boolean, confirmed: boolean) {
   await submit({
     ...layout.value,
     all: batch,
-    copies: copies.value,
+    copies: batch ? copies.value : 1,
     device: m.id,
     preview_id: art.value!.preview_id,
     confirm_stock: confirmed,
@@ -767,50 +799,49 @@ function selectLayer(i: number, e: MouseEvent) {
         ><img :src="'/printer.svg'" alt="" />LabelPrinter</strong
       >
       <template v-if="!center && t">
-        <details ref="fileMenu" class="file-menu">
-          <summary>
-            文件
-            <svg viewBox="0 0 16 16" aria-hidden="true">
-              <path d="m3 5.5 5 5 5-5" />
-            </svg>
-          </summary>
-          <div>
-            <button
-              v-for="op in [
-                '新建',
-                '打开',
-                '保存',
-                '另存为',
-                '导入模板',
-                '导出模板',
-                '导出点阵',
-              ]"
-              @click="fileAction(op)"
-            >
-              {{ op }}
-            </button>
-            <button
-              v-if="isSavedTemplate"
-              class="danger"
-              @click="fileAction('删除模板')"
-            >
-              删除模板
-            </button>
-          </div>
-        </details>
-        <small
-          v-if="dirty"
-          class="unsaved"
-          title="保存模板只保存布局，填写的数据仅本次使用"
-          >{{ layoutDirty ? "未保存" : dataDirty ? "临时数据" : "" }}</small
-        >
+        <div class="file-bar">
+          <button
+            v-for="op in fileGroups.header"
+            :key="op"
+            :class="{ danger: op === '删除模板' }"
+            :disabled="fileDisabled(op)"
+            @click="fileAction(op)"
+          >
+            {{ op }}
+          </button>
+          <details v-if="fileGroups.menu.length" ref="fileMenu" class="file-menu">
+            <summary>
+              {{ fileGroups.header.length ? "更多" : "文件" }}
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path d="m3 5.5 5 5 5-5" />
+              </svg>
+            </summary>
+            <div>
+              <small class="menu-title" v-if="templateTitle">{{ templateTitle }}</small>
+              <button
+                v-for="op in fileGroups.menu"
+                :key="op"
+                :class="{ danger: op === '删除模板' }"
+                :disabled="fileDisabled(op)"
+                @click="fileAction(op)"
+              >
+                {{ op }}
+              </button>
+            </div>
+          </details>
+          <span v-if="templateTitle" class="template-name" :title="templateTitle">
+            {{ templateTitle }}
+          </span>
+          <small
+            v-if="dirty"
+            class="unsaved"
+            title="保存模板只保存布局，填写的数据仅本次使用"
+          >{{ layoutDirty ? "未保存" : dataDirty ? "临时数据" : "" }}</small>
+        </div>
       </template>
-      <span
-        class="host"
-        :title="online ? '打印中心已连接' : '打印中心重连中'"
-        :class="{ ok: online }"
-        >{{ online ? (center ? "中心已连接" : "") : "重连中" }}</span
-      >
+      <span v-if="center || !online" class="host" :class="{ warn: !online }">
+        {{ online ? "中心已连接" : "中心重连中" }}
+      </span>
       <template v-if="!center && t">
         <select
           ref="printerSelect"
@@ -838,34 +869,29 @@ function selectLayer(i: number, e: MouseEvent) {
         <span class="paper-info" :class="{ warn: stockMismatch }">
           <template v-if="!machine">离线编辑</template>
           <template v-else-if="registered"
-            >登记 {{ dimensions(registered) }} mm</template
+            >已登记 {{ dimensions(registered) }} mm</template
           >
           <template v-else>待登记</template>
         </span>
       </template>
-      <button class="switch" @click="center = !center">
+      <button class="switch" @click="centerJob = ''; center = !center">
         {{ center ? "编辑器" : "打印中心" }}
       </button>
     </header>
-    <Center v-if="center && cat" />
+    <Center v-if="center && cat" :initial-job="centerJob" />
     <template v-else-if="t && cat">
       <div class="commandbar">
         <div class="edit-actions">
-          <template v-for="(action, i) in actionLabels" :key="action">
-            <i v-if="i === 3 || i === 5"></i>
+          <template v-for="action in editActions" :key="action.label">
+            <i v-if="action.label === '复制'"></i>
             <button
-              :aria-label="action"
-              :title="action"
-              :disabled="
-                (i === 3 && !canUndo) ||
-                (i === 4 && !canRedo) ||
-                (i >= 5 && !current) ||
-                (i === 2 && saving)
-              "
-              @click="fileAction(action)"
+              :aria-label="action.label"
+              :title="action.label"
+              :disabled="action.disabled"
+              @click="action.run()"
             >
-              <svg viewBox="0 0 24 24"><path :d="actions[action]" /></svg
-              ><span>{{ action }}</span>
+              <svg viewBox="0 0 24 24"><path :d="actions[action.label]" /></svg>
+              <span>{{ action.label }}</span>
             </button>
           </template>
           <i></i>
@@ -881,6 +907,19 @@ function selectLayer(i: number, e: MouseEvent) {
               /></svg
             ><span>吸附</span>
           </button>
+          <template v-if="fileGroups.toolbar.length">
+            <i></i>
+            <button
+              v-for="op in fileGroups.toolbar"
+              :key="op"
+              :aria-label="op"
+              :title="op"
+              @click="fileAction(op)"
+            >
+              <svg viewBox="0 0 24 24"><path :d="actions[op]" /></svg>
+              <span>{{ op }}</span>
+            </button>
+          </template>
         </div>
         <div class="print-actions">
           <template v-if="total > 1">
@@ -896,27 +935,30 @@ function selectLayer(i: number, e: MouseEvent) {
               ›
             </button>
           </template>
-          <label
-            >份数<input
+          <label>份数<input
               type="number"
               min="1"
-              :max="cat.limit"
+              :max="maxCopies"
+              required
+              :aria-invalid="!validCopies"
               v-model.number="copies"
           /></label>
+          <small v-if="!validRecords" class="warn" role="alert">记录数应为 1～{{ cat.limit }} 的整数</small>
+          <small v-else-if="!validCopies" class="warn" role="alert">份数应为 1～{{ maxCopies }} 的整数</small>
           <button
             class="primary"
-            :disabled="busy || preparing"
-            @click="send(false)"
+            :disabled="busy || preparing || !validRecords || (total === 1 && !validCopies)"
+            @click="send(total === 1 && copies > 1)"
           >
-            <svg viewBox="0 0 24 24"><path :d="actions.打印" /></svg
-            >{{ total === 1 && copies === 1 ? "打印" : "打印这张" }}
+            <svg viewBox="0 0 24 24"><path :d="actions.打印" /></svg>
+            {{ total > 1 ? "打印这张" : batchSize && batchSize > 1 ? "打印 " + batchSize + " 张" : "打印" }}
           </button>
           <button
-            v-if="total !== 1 || copies !== 1"
-            :disabled="busy || preparing"
+            v-if="total > 1"
+            :disabled="busy || preparing || !batchSize"
             @click="send(true)"
           >
-            打印全部 {{ total * copies }} 张
+            打印全部{{ batchSize ? " " + batchSize + " 张" : "" }}
           </button>
         </div>
       </div>
@@ -931,17 +973,7 @@ function selectLayer(i: number, e: MouseEvent) {
       </nav>
       <main class="workspace" :data-pane="pane">
         <aside class="left">
-          <nav class="layer-tabs">
-            <button
-              v-for="name in ['图层', '数据源']"
-              :aria-pressed="tabLayer === name"
-              @click="tabLayer = name"
-            >
-              {{ name
-              }}<small v-if="name === '图层'"> {{ elements.length }}</small>
-            </button>
-          </nav>
-          <div class="layer-panel" v-show="tabLayer === '图层'">
+          <section class="palette">
             <h2>组件</h2>
             <div class="tools">
               <button
@@ -954,6 +986,18 @@ function selectLayer(i: number, e: MouseEvent) {
                 <svg viewBox="0 0 24 24"><path :d="path" /></svg>{{ label }}
               </button>
             </div>
+          </section>
+          <nav class="layer-tabs">
+            <button
+              v-for="name in ['图层', '数据源']"
+              :aria-pressed="tabLayer === name"
+              @click="tabLayer = name"
+            >
+              {{ name
+              }}<small v-if="name === '图层'"> {{ elements.length }}</small>
+            </button>
+          </nav>
+          <div class="layer-panel" v-show="tabLayer === '图层'">
             <div class="layer-list">
               <p class="muted" v-if="!layers.length">点击或拖入组件</p>
               <div
@@ -1062,7 +1106,7 @@ function selectLayer(i: number, e: MouseEvent) {
             </button>
             <button
               v-if="job && ['held', 'uncertain'].includes(job.phase)"
-              @click="center = true"
+              @click="centerJob = job.id; center = true"
             >
               查看任务
             </button>
@@ -1085,7 +1129,6 @@ function selectLayer(i: number, e: MouseEvent) {
             :selected="selected"
             :selection="selection"
             :areas="area"
-            :mismatch="stockMismatch"
             :focus="focus"
             :guide="guide"
             :show-area="showArea"
@@ -1245,6 +1288,7 @@ function selectLayer(i: number, e: MouseEvent) {
       <h2>确认换纸</h2>
       <p v-if="machine">请为 {{ machine.alias }} 换上 {{ t?.media.name }} 后确认。</p>
       <p v-else>所选设备不可用，请在打印中心核对。</p>
+      <p v-if="machine">本次打印 {{ all ? batchSize : 1 }} 张</p>
       <footer>
         <button @click="confirmDialog?.close()">取消</button
         ><button

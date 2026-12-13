@@ -38,7 +38,6 @@ const p = defineProps<{
   focus: boolean;
   guide: boolean;
   showArea: boolean;
-  mismatch: boolean;
   values: Obj;
   pending: boolean;
   pageIndex: number;
@@ -895,10 +894,6 @@ defineExpose({ editText, finishText, textDirty, cancel, armLine, fitPage });
         >拖动绘线 <button @click="cancel">取消</button></span
       >
       <span v-else class="feed">
-        <span :class="{ warn: mismatch }" class="paper-size"
-          >画布 {{ template.media.width_mm }} ×
-          {{ template.media.length_mm }} mm</span
-        >
         出纸 {{ ["←", "↑", "→", "↓"][turns] }}
       </span>
     </div>
@@ -1145,14 +1140,6 @@ image {
 .line-tool {
   margin-left: auto;
   color: #4b5563;
-}
-.paper-size {
-  margin-right: 14px;
-}
-@container (max-width: 520px) {
-  .paper-size {
-    display: none;
-  }
 }
 @container (max-width: 400px) {
   .canvas-actions {

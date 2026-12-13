@@ -14,8 +14,9 @@ import {
   uuid,
 } from "./api";
 
-const section = ref("设备"),
-  selected = ref(""),
+const props = defineProps<{ initialJob?: string }>();
+const section = ref(props.initialJob ? "任务" : "设备"),
+  selected = ref(props.initialJob ?? ""),
   filter = ref("all"),
   index = ref(0),
   pos = ref(0),
@@ -117,7 +118,11 @@ const sheets = computed<Obj[]>(() =>
 );
 const paper = (id: string) =>
   cat.value?.media.find((s: Obj) => s.media.id === id)?.media;
-const pages = computed(() => Math.max(1, Math.ceil(list.value.length / 5)));
+const pageSize = 5;
+const pages = computed(() => Math.max(1, Math.ceil(list.value.length / pageSize)));
+const visibleRows = computed(() =>
+  list.value.slice(pos.value * pageSize, (pos.value + 1) * pageSize),
+);
 const stock = computed(() =>
   sheets.value.find((s) => s.media.id === machine.value?.media),
 );
@@ -126,14 +131,11 @@ function stockName(id: string) {
   const s = paper(id);
   return s ? s.width_mm + " × " + s.length_mm + " mm" : "未设置规格";
 }
-function portName(m: Obj) {
-  return m.online
-    ? link(m)
-    : [...new Set(m.ports.map((e: Obj) => (e.usb ? "USB" : "BLE")))].join(
-        " + ",
-      ) || "未连接";
+const showDetail = ref(!!props.initialJob);
+if (props.initialJob) {
+  const row = list.value.findIndex((j) => j.id === props.initialJob);
+  pos.value = Math.max(0, Math.floor(row / pageSize));
 }
-const showDetail = ref(false);
 watch(
   [machines, section, compact],
   () => {
@@ -168,9 +170,10 @@ function pick(v: Obj, open = true) {
   msg.value = "";
   other.value = "";
 }
-async function action(method: string, args: Obj = {}) {
+const savingId = ref("");
+async function action(method: string, args: Obj = {}, id = selected.value) {
   if (saving.value) return;
-  const id = selected.value;
+  savingId.value = id;
   saving.value = method;
   msg.value = "";
   try {
@@ -185,10 +188,11 @@ async function action(method: string, args: Obj = {}) {
             : "";
   } finally {
     saving.value = "";
+    savingId.value = "";
   }
 }
 let revision = 0;
-watch([selected, index, section], async () => {
+async function loadPage() {
   const n = ++revision;
   preview.value = "";
   if (!job.value?.total) return;
@@ -198,7 +202,8 @@ watch([selected, index, section], async () => {
   } catch {
     if (n === revision) msg.value = "暂无打印点阵";
   }
-});
+}
+watch([selected, index, section], loadPage, { immediate: true });
 const rangeDialog = ref<HTMLDialogElement>(),
   rangePreview = ref<{ image: string; payload: Obj }>(),
   running = ref(false);
@@ -310,30 +315,40 @@ async function changeDevice(e: Event, field: "alias" | "media") {
               : "没有符合条件的任务"
           }}
         </p>
-        <button
-          v-for="v in list.slice(pos * 5, pos * 5 + 5)"
+        <div
+          class="record-row"
+          v-for="v in visibleRows"
           :key="v.id"
-          class="record"
-          :aria-pressed="selected === v.id"
-          @click="pick(v)"
         >
-          <template v-if="section === '设备'">
-            <div class="row device-line">
-              <strong>{{ v.alias }}</strong
-              ><span :class="{ connected: v.online, warn: v.reason }">{{
-                v.ambiguous ? "待核对身份" : v.status
-              }}</span>
-            </div>
-            <span
-              >{{ v.unknown ? "发现设备" : stockName(v.media) }} ·
-              {{ portName(v) }}</span
-            ></template
+          <button class="record" :aria-pressed="selected === v.id" @click="pick(v)">
+            <template v-if="section === '设备'">
+              <div class="row device-line">
+                <strong>{{ v.alias }}</strong>
+                <span :class="{ connected: v.online, warn: v.reason }">
+                  {{ v.ambiguous ? "待核对身份" : v.status }}
+                </span>
+              </div>
+              <span>
+                {{ v.unknown ? "发现设备" : stockName(v.media) }}
+                <template v-if="v.online"> · {{ link(v) }}</template>
+              </span>
+            </template>
+            <template v-else>
+              <strong>{{ v.request.title || v.id }}</strong>
+              <span>{{ receipt(v) }}</span>
+            </template>
+          </button>
+          <button
+            v-if="section === '设备'"
+            class="connection"
+            :title="v.button + ' · ' + v.alias"
+            :class="{ primary: !v.online && v.button !== '取消' }"
+            :disabled="!!saving"
+            @click="action(v.online || v.button === '取消' ? 'disconnect' : 'connect', {}, v.id)"
           >
-          <template v-else
-            ><strong>{{ v.request.title || v.id }}</strong
-            ><span>{{ receipt(v) }}</span></template
-          >
-        </button>
+            {{ savingId === v.id && ['connect','disconnect'].includes(saving) ? '处理中…' : v.button }}
+          </button>
+        </div>
         <div class="row" v-if="pages > 1">
           <button @click="pos = Math.max(0, pos - 1)">上一页</button
           >{{ pos + 1 }} / {{ pages
@@ -350,40 +365,17 @@ async function changeDevice(e: Event, field: "alias" | "media") {
         </button>
         <h2 v-if="job">{{ job.request.title || "任务详情" }}</h2>
         <template v-if="machine">
-          <div class="row device-head">
-            <div>
-              <h2 v-if="machine.unknown">{{ machine.alias }}</h2>
-              <label v-else>名称
-                <input
-                  :key="machine.id"
-                  :value="machine.alias"
-                  :disabled="!!saving"
-                  @keydown.enter="($event.target as HTMLInputElement).blur()"
-                  @change="changeDevice($event, 'alias')"
-                />
-              </label>
-              <span :class="{ connected: machine.online, warn: machine.reason }"
-                >{{ machine.status }} · {{ portName(machine) }}</span
-              >
-            </div>
-            <button
-              :class="{ primary: !machine.online && machine.button !== '取消' }"
+          <h2 v-if="machine.unknown">{{ machine.alias }}</h2>
+          <label class="device-name" v-else>
+            名称
+            <input
+              :key="machine.id"
+              :value="machine.alias"
               :disabled="!!saving"
-              @click="
-                action(
-                  machine.online || machine.button === '取消'
-                    ? 'disconnect'
-                    : 'connect',
-                )
-              "
-            >
-              {{
-                saving === "connect" || saving === "disconnect"
-                  ? "处理中…"
-                  : machine.button
-              }}
-            </button>
-          </div>
+              @keydown.enter="($event.target as HTMLInputElement).blur()"
+              @change="changeDevice($event, 'alias')"
+            />
+          </label>
           <p class="warn" v-if="machine.reason" role="status">
             {{ machine.reason }}
           </p>
@@ -455,9 +447,9 @@ async function changeDevice(e: Event, field: "alias" | "media") {
             />
           </div>
           <div class="row" v-if="job.total">
-            <button @click="index = Math.max(0, index - 1)">上一张</button
+            <button :disabled="index === 0" @click="index--">上一张</button
             >{{ index + 1 }} / {{ job.total
-            }}<button @click="index = Math.min(job.total - 1, index + 1)">
+            }}<button :disabled="index + 1 >= job.total" @click="index++">
               下一张
             </button>
           </div>

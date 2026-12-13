@@ -122,20 +122,12 @@ header {
   width: 32px;
   height: 32px;
 }
-.host {
-  display: flex;
-  gap: 6px;
-  align-items: center;
-}
-.host:before {
-  content: "";
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: #b45309;
-}
-.host.ok:before {
-  background: #148356;
+.template-name {
+  min-width: 0;
+  max-width: 24vw;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .switch {
   margin-left: auto;
@@ -374,17 +366,25 @@ footer {
 .device-line {
   width: 100%;
 }
-.device-line span,
-.device-head button {
+.record-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.record-row .record {
+  flex: 1;
+}
+.connection {
+  min-width: 68px;
+}
+.device-line span {
   flex: none;
 }
-.device-line strong,
-.device-head div {
+.device-line strong {
   min-width: 0;
   overflow-wrap: anywhere;
 }
-.device-line span:before,
-.device-head span:before {
+.device-line span:before {
   content: "";
   display: inline-block;
   width: 8px;
@@ -399,34 +399,29 @@ footer {
 .devices .warn {
   color: #a13b0d;
 }
-.device-head {
-  padding: 4px 0;
-}
-.device-head div {
-  flex: 1;
-}
-.device-head label {
+.device-name {
   display: grid;
   gap: 6px;
-  margin-bottom: 6px;
   font-weight: 600;
+  font-size: 16px;
 }
-.device-head input {
+.device-name input {
+  font-weight: 400;
+  font-size: 14px;
   width: 100%;
-  min-width: 0;
 }
-.device-head h2 {
-  font-size: 19px;
-  margin-bottom: 4px;
+.list,
+.details {
+  overflow: auto;
 }
-.device-head button {
-  min-width: 84px;
+.devices .details {
+  gap: 8px;
 }
 .device-group {
   display: grid;
   gap: 8px;
   border-top: 1px solid #d5dce6;
-  padding-top: 12px;
+  padding-top: 8px;
 }
 .range-button svg,
 .devices .list svg {
@@ -446,8 +441,8 @@ footer {
     padding-top: 6px;
     gap: 6px;
   }
-  .device-head {
-    padding: 0;
+  .devices .details {
+    gap: 6px;
   }
   aside,
   .details {
@@ -539,9 +534,6 @@ footer {
   header {
     gap: 5px;
   }
-  header > label {
-    gap: 4px;
-  }
   .grid {
     gap: 6px;
   }
@@ -599,7 +591,7 @@ header .host {
 header .switch {
   margin-left: 0;
 }
-header:not(:has(.file-menu)) .switch {
+header:not(:has(.file-bar)) .switch {
   margin-left: auto;
 }
 header .paper-info.warn {
@@ -611,11 +603,31 @@ header .paper-info {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-header > label {
+.unsaved {
+  margin-left: 8px;
   white-space: nowrap;
 }
-.unsaved {
-  white-space: nowrap;
+.file-bar {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 60px;
+  gap: 2px;
+}
+.file-bar > button {
+  flex: none;
+  border: 0;
+  background: transparent;
+  padding: 0 10px;
+}
+.file-bar > button:hover {
+  background: #e4ebf4;
+}
+.file-bar > .template-name {
+  border-left: 1px solid #d5dce6;
+  border-radius: 0;
+  padding-left: 10px;
+  margin-left: 4px;
 }
 .file-menu {
   position: relative;
@@ -642,7 +654,12 @@ header > label {
 .file-menu[open] summary {
   background: #e4ebf4;
 }
+.menu-title {
+  display: none;
+}
 .file-menu > div {
+  max-height: calc(100dvh - 64px);
+  overflow: auto;
   display: grid;
   position: absolute;
   z-index: 8;
@@ -677,12 +694,13 @@ header > label {
   gap: 6px;
 }
 .commandbar {
-  padding: 6px 14px;
+  padding: 6px 16px;
   justify-content: space-between;
   background: white;
   border-bottom: 1px solid #d5dce6;
 }
 .edit-actions {
+  flex: none;
   gap: 2px;
 }
 .edit-actions button {
@@ -700,16 +718,21 @@ header > label {
   height: 19px;
 }
 .print-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
   white-space: nowrap;
 }
+.print-actions input[aria-invalid="true"] {
+  border-color: #a13b0d;
+}
 .print-actions input {
-  width: 60px;
+  width: 68px;
 }
 .print-actions button {
   justify-content: center;
 }
 .print-actions .primary {
-  min-width: 90px;
+  min-width: 96px;
 }
 .left,
 .right {
@@ -717,20 +740,19 @@ header > label {
   gap: 10px;
   padding: 14px 16px;
 }
-.left {
-  overflow: hidden;
+.palette {
+  flex: none;
+  overflow: auto;
+  max-height: 55%;
+}
+.palette h2 {
+  margin-bottom: 6px;
 }
 .layer-panel,
 .data-panel {
   flex: 1;
   min-height: 0;
   overflow: auto;
-}
-.layer-panel {
-  container: layers / size;
-  display: flex;
-  flex-direction: column;
-  gap: inherit;
 }
 .data-panel > * {
   flex-shrink: 0;
@@ -761,20 +783,6 @@ header > label {
 .layer-tabs small {
   font-weight: 400;
   margin-left: 4px;
-}
-.layer-list {
-  border-top: 1px solid #dfe5ed;
-  padding-top: 4px;
-  flex: 1;
-  overflow: auto;
-  min-height: 48px;
-}
-/* Let the palette and layers scroll together when only a few rows would fit. */
-@container layers (max-height: 400px) {
-  .layer-list {
-    flex: none;
-    overflow: visible;
-  }
 }
 .layer-list p {
   text-align: center;
@@ -982,9 +990,13 @@ header > label {
     min-height: 32px;
   }
 }
+@media (min-width: 1121px) and (max-width: 1200px) {
+  .edit-actions button {
+    padding-inline: 5px;
+  }
+}
 @media (max-width: 1120px) {
-  .edit-actions button span,
-  .unsaved {
+  .edit-actions button span {
     display: none;
   }
   .edit-actions button {
@@ -1000,20 +1012,20 @@ header > label {
     font-size: 13px;
   }
   .workspace {
-    grid-template-columns: 170px minmax(0, 1fr) 240px;
+    grid-template-columns: 180px minmax(0, 1fr) 240px;
   }
   .layer button {
     width: 23px;
   }
-  .brand,
-  .host {
+  .brand {
     display: none;
   }
-  header .file-menu {
-    margin-right: auto;
+  header > select[aria-label="打印机"] {
+    max-width: 32vw;
   }
+  header,
   .commandbar {
-    padding-inline: 6px;
+    padding-inline: 10px;
   }
   .commandbar .edit-actions button {
     padding: 0 5px;
@@ -1024,6 +1036,9 @@ header > label {
   .print-actions {
     gap: 4px;
   }
+  .tools {
+    gap: 3px 1px;
+  }
   .tools button {
     font-size: 12px;
   }
@@ -1033,9 +1048,23 @@ header > label {
     grid-template-columns: minmax(0, 1fr);
   }
   .workspace:not([data-pane="组件"]) .left,
-  .workspace:not([data-pane="画布"]) .studio,
+  .workspace:not([data-pane="画布"]) .studio > :not(.editor-notice),
   .workspace:not([data-pane="面板"]) .right {
     display: none;
+  }
+  .workspace:not([data-pane="画布"]) .studio {
+    display: contents;
+  }
+  .workspace:not([data-pane="画布"]):has(.editor-notice) {
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .workspace:not([data-pane="画布"]) .editor-notice {
+    position: static;
+    transform: none;
+    order: -1;
+    width: 100%;
+    max-width: none;
+    flex-wrap: wrap;
   }
   .narrow {
     display: flex;
@@ -1064,7 +1093,10 @@ header > label {
   .print-actions {
     justify-content: flex-end;
     gap: 4px;
-    flex-wrap: wrap;
+    font-size: 14px;
+  }
+  .print-actions label {
+    gap: 4px;
   }
   .print-actions button {
     padding: 0 6px;
@@ -1073,30 +1105,31 @@ header > label {
     min-width: 0;
   }
   .print-actions input {
-    width: 48px;
+    width: 60px;
+  }
+  .file-bar {
+    flex: none;
+  }
+  .menu-title {
+    display: block;
+    max-width: 60vw;
+    padding: 4px 10px;
+    overflow-wrap: anywhere;
   }
   .print-actions svg,
   .brand,
   .paper-info,
-  .host {
+  .template-name {
     display: none;
   }
   header {
-    padding: 5px;
+    padding: 5px 6px;
     gap: 4px;
   }
   header > select {
     flex: 1;
     max-width: none;
     width: 0;
-  }
-  header > label {
-    gap: 2px;
-    font-size: 0;
-  }
-  header > label select {
-    font-size: 14px;
-    padding: 0 3px;
   }
   header > .switch {
     min-width: 0;
@@ -1105,8 +1138,5 @@ header > label {
   .left,
   .right {
     padding: 12px 16px;
-  }
-  .layer-list {
-    min-height: 80px;
   }
 }
