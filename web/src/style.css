@@ -402,6 +402,19 @@ footer {
 .device-head {
   padding: 4px 0;
 }
+.device-head div {
+  flex: 1;
+}
+.device-head label {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 6px;
+  font-weight: 600;
+}
+.device-head input {
+  width: 100%;
+  min-width: 0;
+}
 .device-head h2 {
   font-size: 19px;
   margin-bottom: 4px;
@@ -421,16 +434,12 @@ footer {
   height: 18px;
   margin-right: 6px;
 }
-.settings-toggle,
 .back {
   justify-self: start;
   align-self: flex-start;
   border: 0;
   padding: 0 4px;
   font-size: inherit;
-}
-.settings-toggle {
-  font-weight: 600;
 }
 @media (max-height: 710px) {
   .device-group {
@@ -605,16 +614,6 @@ header .paper-info {
 header > label {
   white-space: nowrap;
 }
-header .doc-title {
-  width: clamp(90px, 17vw, 290px);
-  background: transparent;
-  border-color: transparent;
-  text-overflow: ellipsis;
-}
-header .doc-title:is(:hover, :focus) {
-  background: white;
-  border-color: #818d9e;
-}
 .unsaved {
   white-space: nowrap;
 }
@@ -660,13 +659,10 @@ header .doc-title:is(:hover, :focus) {
   border: none;
   text-align: left;
 }
-.data-entry,
 .quiet {
   background: transparent;
   border-color: transparent;
   padding: 0 6px;
-}
-.quiet {
   color: #234eb9;
   height: 30px;
 }
@@ -1010,11 +1006,10 @@ header .doc-title:is(:hover, :focus) {
     width: 23px;
   }
   .brand,
-  .host,
-  .data-entry {
+  .host {
     display: none;
   }
-  header .doc-title {
+  header .file-menu {
     margin-right: auto;
   }
   .commandbar {
@@ -1082,10 +1077,8 @@ header .doc-title:is(:hover, :focus) {
   }
   .print-actions svg,
   .brand,
-  .data-entry,
   .paper-info,
-  .host,
-  header .doc-title {
+  .host {
     display: none;
   }
   header {

@@ -49,7 +49,6 @@ pub fn init(c: &Connection) -> Result<()> {
 ").map_err(err)?;
     for (table, key, ty) in [
         ("machines", "paused", "integer not null default 0"),
-        ("machines", "preference", "text not null default 'auto'"),
         ("jobs", "planned_media", "text"),
         ("jobs", "planned_material", "text"),
         ("jobs", "source", "text not null default 'CLI'"),
@@ -226,7 +225,6 @@ pub struct Machine {
     pub ble: bool,
     pub ambiguous: bool,
     pub paused: bool,
-    pub preference: String,
 }
 impl Machine {
     pub fn matches_stock(&self, request: &Request) -> bool {
@@ -262,7 +260,7 @@ pub fn online_targets<'a>(
 
 pub fn machines(c: &Connection) -> Result<Vec<Machine>> {
     let mut s=c.prepare("select m.id,model,alias,media,material,max(e.online),max(e.online*e.usb),
-    exists(select 1 from endpoints a join endpoints b on a.usb<>b.usb join machines mb on mb.id=b.machine where a.machine=m.id and mb.model=m.model and mb.id<>m.id and a.online and b.online and not exists(select 1 from separate where separate.a=min(m.id,mb.id) and separate.b=max(m.id,mb.id)) and (a.identity is null or b.identity is null or a.identity=b.identity)) ,max(e.online*(1-e.usb)),m.paused,m.preference from machines m join endpoints e on e.machine=m.id where m.model in ('P0','P2') group by m.id order by alias,m.id").map_err(err)?;
+    exists(select 1 from endpoints a join endpoints b on a.usb<>b.usb join machines mb on mb.id=b.machine where a.machine=m.id and mb.model=m.model and mb.id<>m.id and a.online and b.online and not exists(select 1 from separate where separate.a=min(m.id,mb.id) and separate.b=max(m.id,mb.id)) and (a.identity is null or b.identity is null or a.identity=b.identity)) ,max(e.online*(1-e.usb)),m.paused from machines m join endpoints e on e.machine=m.id where m.model in ('P0','P2') group by m.id order by alias,m.id").map_err(err)?;
     let rows = s
         .query_map([], |r| {
             Ok(Machine {
@@ -280,7 +278,6 @@ pub fn machines(c: &Connection) -> Result<Vec<Machine>> {
                 usb: r.get(6)?,
                 ambiguous: r.get(7)?,
                 paused: r.get(9)?,
-                preference: r.get(10)?,
             })
         })
         .map_err(err)?;
@@ -519,16 +516,11 @@ mod tests {
             register(&mut c, "hid:a", true, Model::P2, "P2", Some("a")).unwrap(),
             id
         );
-        c.execute("update machines set preference='ble' where id=?", [&id])
+        // An existing installation may still have a BLE preference stored.
+        c.execute_batch("alter table machines add column preference text not null default 'ble'")
             .unwrap();
         assert_eq!(
             preferred_endpoint(&c, &id, None).unwrap().as_deref(),
-            Some("ble:a")
-        );
-        assert_eq!(
-            preferred_endpoint(&c, &id, Some(Transport::Usb))
-                .unwrap()
-                .as_deref(),
             Some("hid:a")
         );
         connection(&c, &id, false).unwrap();
@@ -543,7 +535,6 @@ mod tests {
         recover(&c).unwrap();
         let m = &machines(&c).unwrap()[0];
         assert!(!m.paused && !m.online);
-        assert_eq!(m.preference, "ble");
     }
     #[test]
     fn upgrade_stops_publishing_but_retains_old_events() {
@@ -770,7 +761,7 @@ pub fn preferred_endpoint(
     transport: Option<Transport>,
 ) -> Result<Option<String>> {
     c.query_row(
-        "select key from endpoints where machine=?1 and online and (?2 is null or usb=?2) order by usb=(select preference<>'ble' from machines where id=?1) desc,key limit 1",
+        "select key from endpoints where machine=?1 and online and (?2 is null or usb=?2) order by usb desc,key limit 1",
         params![id,transport.map(|t|t==Transport::Usb)],
         |r| r.get(0),
     )

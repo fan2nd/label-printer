@@ -276,20 +276,13 @@ fn dispatch(c: &mut Connection, method: &str, p: Value) -> Result<Value> {
             tx.commit().map_err(err)?;
             Ok(Value::Null)
         }
-        "settings" => {
+        "rename" => {
             let alias = required(&p, "alias")?.trim();
-            let pref = required(&p, "preference")?;
             if alias.is_empty() {
-                return Err("请填写设备别名".into());
+                return Err("请填写设备名称".into());
             }
-            if !matches!(pref, "auto" | "usb" | "ble") {
-                return Err("请选择连接偏好".into());
-            }
-            if c.execute(
-                "update machines set alias=?,preference=? where id=?",
-                params![alias, pref, id],
-            )
-            .map_err(err)?
+            if c.execute("update machines set alias=? where id=?", params![alias, id])
+                .map_err(err)?
                 == 0
             {
                 return Err("设备已变化，请刷新列表".into());
@@ -470,18 +463,13 @@ fn browser_fixture() {
 
 #[cfg(test)]
 #[test]
-fn changing_paper_is_independent_of_alias_material_and_preference() {
+fn changing_paper_preserves_name_and_material() {
     let mut c = Connection::open_in_memory().unwrap();
     db::init(&c).unwrap();
     let id = db::register(&mut c, "ble:qa", false, Model::P2, "P2", Some("qa")).unwrap();
     let paper = core::Media::for_model(Model::P2);
     super::set_stock(&c, &id, paper.id, "亚银").unwrap();
-    dispatch(
-        &mut c,
-        "settings",
-        json!({"id":id,"alias":"工作台","preference":"ble"}),
-    )
-    .unwrap();
+    dispatch(&mut c, "rename", json!({"id":id,"alias":"工作台"})).unwrap();
     let other = media_list()
         .unwrap()
         .into_iter()
@@ -496,8 +484,5 @@ fn changing_paper_is_independent_of_alias_material_and_preference() {
     .is_err());
     let m = &db::machines(&c).unwrap()[0];
     assert_eq!(m.media, Some(other.id.to_string()));
-    assert_eq!(
-        (&*m.alias, &*m.material, &*m.preference),
-        ("工作台", "亚银", "ble")
-    );
+    assert_eq!((&*m.alias, &*m.material), ("工作台", "亚银"));
 }

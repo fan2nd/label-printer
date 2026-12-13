@@ -19,14 +19,12 @@ const section = ref("设备"),
   filter = ref("all"),
   index = ref(0),
   pos = ref(0),
-  edit = ref<Obj>({}),
   msg = ref(""),
   preview = ref(""),
   other = ref(""),
   rangeJob = ref("");
 const narrow = window.matchMedia("(max-width: 960px)");
 const compact = ref(narrow.matches),
-  settings = ref(false),
   saving = ref(""),
   scanning = computed(() =>
     state.value.scans?.some((s: Obj) => s.state !== "done"),
@@ -165,9 +163,7 @@ function reset() {
 }
 function pick(v: Obj, open = true) {
   showDetail.value = open;
-  settings.value = false;
   selected.value = v.id;
-  edit.value = { ...v };
   index.value = 0;
   msg.value = "";
   other.value = "";
@@ -184,13 +180,9 @@ async function action(method: string, args: Obj = {}) {
       msg.value =
         method === "stock"
           ? "规格已保存"
-          : method === "settings"
-            ? "设置已保存"
+          : method === "rename"
+            ? "名称已保存"
             : "";
-  } catch (e) {
-    if (method === "settings" && machine.value?.id === id)
-      edit.value = { ...machine.value };
-    throw e;
   } finally {
     saving.value = "";
   }
@@ -250,21 +242,15 @@ async function printRange() {
   rangeJob.value = active.value;
 }
 const latest = computed(() => jobs.value.find((j) => j.id === rangeJob.value));
-async function changeStock(e: Event) {
-  const select = e.target as HTMLSelectElement;
-  const id = machine.value!.id;
+async function changeDevice(e: Event, field: "alias" | "media") {
+  const input = e.target as HTMLInputElement | HTMLSelectElement;
+  const id = selected.value;
   try {
-    await action("stock", { media: select.value });
+    await action(field === "alias" ? "rename" : "stock", { [field]: input.value.trim() });
   } finally {
-    if (machine.value?.id === id) select.value = machine.value?.media ?? "";
+    const current = machine.value;
+    if (current && current.id === id) input.value = current[field] ?? "";
   }
-}
-function portStatus(usb: boolean) {
-  const ports = machine.value?.ports.filter((e: Obj) => e.usb === usb);
-  if (usb ? machine.value?.usb : machine.value?.ble) return "已连接";
-  return ports?.some((e: Obj) => ["connecting", "requested"].includes(e.state))
-    ? "连接中"
-    : "未连接";
 }
 </script>
 <template>
@@ -366,7 +352,16 @@ function portStatus(usb: boolean) {
         <template v-if="machine">
           <div class="row device-head">
             <div>
-              <h2>{{ machine.alias }}</h2>
+              <h2 v-if="machine.unknown">{{ machine.alias }}</h2>
+              <label v-else>名称
+                <input
+                  :key="machine.id"
+                  :value="machine.alias"
+                  :disabled="!!saving"
+                  @keydown.enter="($event.target as HTMLInputElement).blur()"
+                  @change="changeDevice($event, 'alias')"
+                />
+              </label>
               <span :class="{ connected: machine.online, warn: machine.reason }"
                 >{{ machine.status }} · {{ portName(machine) }}</span
               >
@@ -393,12 +388,12 @@ function portStatus(usb: boolean) {
             {{ machine.reason }}
           </p>
           <template v-if="!machine.unknown">
-            <section class="device-group" v-if="!settings || !compact">
-              <h2>标签规格</h2>
+            <section class="device-group">
+              <h2>耗材</h2>
               <select
-                aria-label="标签规格"
+                aria-label="耗材"
                 :value="machine.media ?? ''"
-                @change="changeStock"
+                @change="changeDevice($event, 'media')"
                 :disabled="!!saving"
               >
                 <option disabled value="">选择标签规格</option>
@@ -412,10 +407,7 @@ function portStatus(usb: boolean) {
                 {{ loaded.dpi }} dpi</small
               >
             </section>
-            <section
-              class="device-group"
-              v-if="(!settings || !compact) && loaded"
-            >
+            <section class="device-group" v-if="loaded">
               <h2>打印测试</h2>
               <button
                 class="range-button"
@@ -428,48 +420,6 @@ function portStatus(usb: boolean) {
                   /></svg
                 >边界标定
               </button>
-            </section>
-            <section class="device-group">
-              <button
-                class="settings-toggle"
-                :aria-expanded="settings"
-                @click="settings = !settings"
-              >
-                {{ settings ? "▾" : "▸" }} 设备设置
-              </button>
-              <template v-if="settings">
-                <label
-                  >设备别名<input
-                    v-model="edit.alias"
-                    @keydown.enter="($event.target as HTMLInputElement).blur()"
-                    @change="
-                      action('settings', {
-                        alias: edit.alias,
-                        preference: edit.preference,
-                      })
-                    "
-                /></label>
-                <label
-                  >连接偏好<select
-                    v-model="edit.preference"
-                    :disabled="!!saving"
-                    @change="
-                      action('settings', {
-                        alias: edit.alias,
-                        preference: edit.preference,
-                      })
-                    "
-                  >
-                    <option value="auto">自动</option>
-                    <option value="usb">USB</option>
-                    <option value="ble">BLE</option>
-                  </select></label
-                >
-                <div class="row muted">
-                  <span>USB · {{ portStatus(true) }}</span
-                  ><span>蓝牙 · {{ portStatus(false) }}</span>
-                </div>
-              </template>
             </section>
           </template>
           <template v-if="machine.ambiguous"

@@ -60,7 +60,7 @@ const rows = ref<Obj[]>([{}]),
   confirmDialog = ref<HTMLDialogElement>(),
   alertDialog = ref<HTMLDialogElement>(),
   all = ref(false),
-  transport = ref("");
+  printerSelect = ref<HTMLSelectElement>();
 const devices = computed<Obj[]>(() =>
     state.value.machines.filter((m: Obj) => !m.ambiguous),
   ),
@@ -188,12 +188,10 @@ function closeMenu(e: Event) {
   if (fileMenu.value && !fileMenu.value.contains(e.target as Node))
     fileMenu.value.open = false;
 }
+onMounted(() => window.addEventListener("keydown", keyboard, true));
+onUnmounted(() => window.removeEventListener("keydown", keyboard, true));
 onMounted(() => document.addEventListener("pointerdown", closeMenu));
 onUnmounted(() => document.removeEventListener("pointerdown", closeMenu));
-function showData() {
-  tabLayer.value = "数据源";
-  pane.value = "组件";
-}
 function clearOutside() {
   ensurePreview();
   const outside = new Set(
@@ -310,7 +308,7 @@ function chooseStock(s: Obj | undefined) {
   if (!s) return;
   t.value = {
     id: uuid(),
-    name: "物料标签",
+    name: "未命名标签",
     media: clone(s.media),
     elements: t.value?.elements ?? [],
     area: { kind: "full" },
@@ -327,7 +325,6 @@ function chooseStock(s: Obj | undefined) {
 let manualTarget = false;
 function target(id: string) {
   device.value = id;
-  transport.value = "";
   const m = machine.value;
   if (!m) return;
   model.value = m.model;
@@ -530,14 +527,24 @@ function useTemplate(v: Obj) {
   notice.value = "";
   nextTick(() => canvas.value?.fitPage());
 }
+const isSavedTemplate = computed(() =>
+  cat.value?.templates.some((s: Obj) => s.id === t.value?.id),
+);
 async function save(copy = false) {
   if (saving.value) return;
   canvas.value?.finishText();
-  const draft = t.value!,
-    name = copy ? window.prompt("另存为", draft.name + " 副本") : draft.name;
-  if (name === null) return;
+  const draft = t.value!;
+  let name = draft.name;
+  if (copy || !isSavedTemplate.value) {
+    const answer = window.prompt(
+      copy ? "另存为" : "请填写模板名称",
+      copy ? draft.name + " 副本" : "",
+    );
+    if (answer === null) return;
+    name = answer.trim();
+    if (!name) throw Error("请填写模板名称");
+  }
   const before = history.template.value;
-  if (!name.trim()) throw Error("请填写模板名称");
   saving.value = true;
   try {
     const list = await api("save", {
@@ -547,7 +554,7 @@ async function save(copy = false) {
     if (t.value !== draft) return;
     const saved = list.at(-1);
     const state = JSON.parse(before);
-    if (t.value.name === state.name) t.value.name = saved.name;
+    draft.name = saved.name;
     t.value.id = saved.id;
     state.name = saved.name;
     state.id = saved.id;
@@ -628,7 +635,6 @@ async function send(batch: boolean, confirmed = false) {
   if (busy.value || preparing.value) return;
   canvas.value?.finishText();
   const target = device.value,
-    link = transport.value,
     quantity = copies.value,
     stockId = machine.value?.media;
   preparing.value = true;
@@ -637,7 +643,6 @@ async function send(batch: boolean, confirmed = false) {
     if (center.value || (confirmed && !confirmDialog.value?.open)) return;
     if (
       target !== device.value ||
-      link !== transport.value ||
       quantity !== copies.value ||
       stockId !== machine.value?.media
     )
@@ -658,9 +663,15 @@ async function sendReviewed(batch: boolean, confirmed: boolean) {
   )
     throw Error("记录数须为 1 至 " + cat.value!.limit);
   const m = machine.value;
-  all.value = batch;
-  if (!m || (!confirmed && m.media !== t.value!.media.id)) {
-    if (confirmed) throw Error("请选择打印机");
+  if (!m) {
+    confirmDialog.value?.close();
+    printerSelect.value?.focus();
+    active.value = "";
+    notice.value = device.value ? "所选设备不可用，请在打印中心核对" : "请在顶栏选择打印机";
+    return;
+  }
+  if (!confirmed && m.media !== t.value!.media.id) {
+    all.value = batch;
     confirmDialog.value?.showModal();
     return;
   }
@@ -669,7 +680,6 @@ async function sendReviewed(batch: boolean, confirmed: boolean) {
     all: batch,
     copies: copies.value,
     device: m.id,
-    transport: transport.value || null,
     preview_id: art.value!.preview_id,
     confirm_stock: confirmed,
     previous_stock: m.media,
@@ -745,15 +755,11 @@ function selectLayer(i: number, e: MouseEvent) {
   pick(i, e.shiftKey);
   pane.value = "画布";
 }
-const draftName = computed(() =>
-  cat.value?.templates.some((s: Obj) => s.id === t.value?.id),
-);
 </script>
 <template>
   <div
     class="shell"
     @wheel="wheel"
-    @keydown.capture="keyboard"
     @focusout="history.endInput()"
   >
     <header>
@@ -784,7 +790,7 @@ const draftName = computed(() =>
               {{ op }}
             </button>
             <button
-              v-if="draftName"
+              v-if="isSavedTemplate"
               class="danger"
               @click="fileAction('删除模板')"
             >
@@ -792,13 +798,6 @@ const draftName = computed(() =>
             </button>
           </div>
         </details>
-        <button class="data-entry" @click="showData">数据源</button>
-        <input
-          class="doc-title"
-          aria-label="模板名称"
-          title="模板名称"
-          v-model="t.name"
-        />
         <small
           v-if="dirty"
           class="unsaved"
@@ -814,6 +813,7 @@ const draftName = computed(() =>
       >
       <template v-if="!center && t">
         <select
+          ref="printerSelect"
           aria-label="打印机"
           :value="device"
           @change="
@@ -842,13 +842,6 @@ const draftName = computed(() =>
           >
           <template v-else>待登记</template>
         </span>
-        <label v-if="model === 'P0' && machine"
-          >链路<select v-model="transport">
-            <option value="">自动</option>
-            <option value="usb">USB</option>
-            <option value="ble">BLE</option>
-          </select></label
-        >
       </template>
       <button class="switch" @click="center = !center">
         {{ center ? "编辑器" : "打印中心" }}
@@ -1249,39 +1242,17 @@ const draftName = computed(() =>
       >
     </dialog>
     <dialog ref="confirmDialog">
-      <h2>确认打印</h2>
-      <select v-model="device" aria-label="选择设备">
-        <option value="">选择打印机</option>
-        <option
-          v-for="m in devices.filter((m) => m.model === model)"
-          :value="m.id"
-        >
-          {{ m.alias }} · {{ link(m) }}
-        </option>
-      </select>
-      <p v-if="!devices.some((m) => m.model === model)">
-        未发现 {{ model }}，请开机或在打印中心重连。
-      </p>
-      <p v-if="machine && machine.media !== t?.media.id">
-        请换上 {{ t?.media.name }} 后确认。
-      </p>
-      <label v-if="model === 'P0'"
-        >链路<select v-model="transport">
-          <option value="">自动（优先 USB）</option>
-          <option value="usb">USB</option>
-          <option value="ble">BLE</option>
-        </select></label
-      >
+      <h2>确认换纸</h2>
+      <p v-if="machine">请为 {{ machine.alias }} 换上 {{ t?.media.name }} 后确认。</p>
+      <p v-else>所选设备不可用，请在打印中心核对。</p>
       <footer>
         <button @click="confirmDialog?.close()">取消</button
         ><button
           class="primary"
-          :disabled="busy || preparing"
+          :disabled="busy || preparing || !machine"
           @click="send(all, true)"
         >
-          {{
-            machine && machine.media !== t?.media.id ? "已换纸并打印" : "打印"
-          }}
+          已换纸并打印
         </button>
       </footer>
     </dialog>
