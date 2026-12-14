@@ -381,7 +381,7 @@ mod tests {
                 }
                 assert!(!svg.contains("·</title>"));
                 let pixels = Model::P0.rasterize(&svg, &t.media).unwrap();
-                assert!(pixels[region * 12..].iter().all(|v| *v == 0));
+
                 let mut columns = pixels
                     .chunks_exact(12)
                     .enumerate()
@@ -392,8 +392,10 @@ mod tests {
                 if model == long {
                     let art = crate::core::Artwork::new(&t.elements[0], &row, "0001", 0).unwrap();
                     let body = art.lines.iter().find(|line| !line.heading).unwrap();
-                    assert!(body.size < 12);
+                    assert_eq!(body.size, 16);
+                    assert!(art.bounds.w > t.elements[0].w);
                 } else {
+                    assert!(pixels[region * 12..].iter().all(|v| *v == 0));
                     assert!(
                         left.abs_diff(region - 1 - right) <= 3,
                         "{model}: {left}..{right}"

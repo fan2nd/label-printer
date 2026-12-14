@@ -84,8 +84,17 @@ impl Layout {
                     } else {
                         None
                     };
+                    let overflow = f.fitted_text() && (bounds.w > f.w || bounds.h > f.h);
+                    if overflow {
+                        info["warnings"].as_array_mut().unwrap().push(json!(format!(
+                            "元素 {} 已达最小字号 {} 点，内容超出文字框",
+                            n + 1,
+                            core::MIN_FONT_SIZE
+                        )));
+                    }
                     let mut item = json!({
                         "breaks":breaks, "field":bounds, "image":image, "lines":lines,
+                        "overflow":overflow,
                         "error":error, "excess":excess, "outside":outside
                     });
                     if active {
@@ -210,6 +219,49 @@ pub fn submit(c: &mut Connection, p: Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn text_defaults_and_overflow_match_print_on_both_models() {
+        for model in [Model::P0, Model::P2] {
+            let mut t = Template::example();
+            t.media = core::Media::for_model(model);
+            t.elements.truncate(1);
+            let f = &mut t.elements[0];
+            f.text = "CW32".into();
+            f.font_size = None;
+            (f.x, f.y, f.w, f.h) = (80, 40, 10, 8);
+            let id = f.id;
+            let mut p = json!({"model":model,"template":t,"edit_id":id});
+            assert_eq!(
+                preview(&p).unwrap()["items"][0]["edit_lines"][0]["size"],
+                32
+            );
+            let field = &mut p["template"]["elements"][0];
+            field["auto_size"] = json!(true);
+            field["text"] = json!("CW32\nL010");
+            for rotation in [0, 90, 180, 270] {
+                p["template"]["elements"][0]["rotation"] = json!(rotation);
+                let result = preview(&p).unwrap();
+                assert_eq!(result["warnings"].as_array().unwrap().len(), 1);
+                let item = &result["items"][0];
+                assert_eq!(item["lines"].as_array().unwrap().len(), 2);
+                for i in 0..2 {
+                    assert_eq!(item["lines"][i]["size"], 16);
+                    assert_eq!(item["lines"][i]["rect"], item["edit_lines"][i]["rect"]);
+                }
+                let (sheet, _) = Layout::parse(&p).unwrap().sheet(0, false).unwrap();
+                assert_eq!(result["image"], sheet.preview);
+                assert!(sheet.pixels.iter().any(|&b| b != 0));
+            }
+            let field = &mut p["template"]["elements"][0];
+            field["w"] = json!(100);
+            field["h"] = json!(60);
+            field["font_size"] = json!(12);
+            let result = preview(&p).unwrap();
+            assert_eq!(result["warnings"], json!([]));
+            assert_eq!(result["items"][0]["lines"][0]["size"], 16);
+        }
+    }
+
     #[test]
     fn isolated_rotated_layer_matches_the_submitted_bitmap_including_transparency() {
         use base64::{engine::general_purpose::STANDARD, Engine};

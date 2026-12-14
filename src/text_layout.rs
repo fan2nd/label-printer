@@ -1,5 +1,5 @@
 //! Legal display breaks and measured line layout. The caller keeps the complete source string.
-use crate::core::measure_text;
+use crate::core::{measure_text, DEFAULT_FONT_SIZE, MIN_FONT_SIZE};
 use std::collections::BTreeSet;
 
 fn cjk(c: char) -> bool {
@@ -204,28 +204,36 @@ pub(crate) fn fit_size<T>(
 ) -> Result<Option<(u32, T)>, String> {
     let name = crate::raster::resolved_family(font);
     let chosen = crate::bitmap_font::Family::named(name);
-    if name == crate::raster::LABEL_FONT || chosen.is_some() {
-        for size in (1..=cap).rev() {
-            if native_grid(value, size, chosen)? {
-                if let Some(value) = probe(size)? {
-                    return Ok(Some((size, value)));
+    let cap = cap.max(MIN_FONT_SIZE);
+    for (floor, ceiling) in [
+        (DEFAULT_FONT_SIZE, cap),
+        (MIN_FONT_SIZE, cap.min(DEFAULT_FONT_SIZE - 1)),
+    ] {
+        if name == crate::raster::LABEL_FONT || chosen.is_some() {
+            for size in (floor..=ceiling).rev() {
+                if native_grid(value, size, chosen)? {
+                    if let Some(value) = probe(size)? {
+                        return Ok(Some((size, value)));
+                    }
                 }
             }
         }
-    }
-    let mut lo = 1;
-    let mut hi = cap;
-    let mut best = None;
-    while lo <= hi {
-        let mid = lo + (hi - lo) / 2;
-        if let Some(value) = probe(mid)? {
-            best = Some((mid, value));
-            lo = mid + 1;
-        } else {
-            hi = mid - 1;
+        let (mut lo, mut hi) = (floor, ceiling);
+        let mut best = None;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            if let Some(value) = probe(mid)? {
+                best = Some((mid, value));
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        if best.is_some() {
+            return Ok(best);
         }
     }
-    Ok(best)
+    Ok(None)
 }
 
 pub(crate) fn fit<'a>(
@@ -249,8 +257,8 @@ mod tests {
     #[test]
     fn size_search_accounts_for_the_actual_scripts_on_the_label() {
         for (text, cap, expected) in [
-            ("稳压", 15, 15),
-            ("RP2354A", 15, 14),
+            ("稳压", 15, 16),
+            ("RP2354A", 15, 16),
             ("10 kΩ ±1%", 23, 22),
             ("稳压 3.3V", 23, 16),
             ("稳压 3.3V", 29, 28),
@@ -275,11 +283,14 @@ mod tests {
             .unwrap();
         assert_eq!(system.size, 29);
 
-        let narrow = measure_text(part, 10, None).unwrap().0;
+        let narrow = measure_text(part, 16, None).unwrap().0;
+        assert!(fit(part, narrow - 1, 100, 29, None, &[], true)
+            .unwrap()
+            .is_none());
         let compact = fit(part, narrow, 100, 29, None, &[], true)
             .unwrap()
             .unwrap();
-        assert!(compact.size < 12);
+        assert_eq!(compact.size, 16);
         assert_eq!(compact.lines, [part]);
         assert!(measure_text(part, compact.size, None).unwrap().0 <= narrow);
     }

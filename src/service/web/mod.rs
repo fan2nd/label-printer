@@ -198,7 +198,7 @@ fn catalog() -> Result<Value> {
         .map(|s| json!({"template":s.template,"values":s.values}))
         .collect::<Vec<_>>();
     Ok(
-        json!({"address":address(),"media":media,"presets":presets,"templates":storage::templates()?,"fonts":raster::font_families(),"limit":core::MAX_BATCH,"maxFields":core::MAX_FIELDS,"font":raster::LABEL_FONT}),
+        json!({"address":address(),"media":media,"presets":presets,"templates":storage::templates()?,"defaultFontSize":core::DEFAULT_FONT_SIZE,"minFontSize":core::MIN_FONT_SIZE,"fonts":raster::font_families(),"limit":core::MAX_BATCH,"maxFields":core::MAX_FIELDS,"font":raster::LABEL_FONT}),
     )
 }
 fn dispatch(c: &mut Connection, method: &str, p: Value) -> Result<Value> {

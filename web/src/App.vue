@@ -1082,7 +1082,7 @@ function selectLayer(i: number, e: MouseEvent) {
           <div
             class="editor-notice"
             role="status"
-            v-if="feedback || warning || art?.items.some((i: Obj) => i.outside)"
+            v-if="feedback || warning || art?.warnings?.length || art?.items.some((i: Obj) => i.outside)"
           >
             <span v-if="feedback" :class="{ warn: renderError || !online }">{{
               feedback
@@ -1090,6 +1090,7 @@ function selectLayer(i: number, e: MouseEvent) {
             <button v-if="renderError" @pointerdown.prevent @click="refresh">
               重试
             </button>
+            <span v-if="art?.warnings?.length" class="warn">{{ art.warnings[0] }}</span>
             <span v-if="warning" class="warn">内容超出安全边界</span>
             <button
               v-if="art?.items.some((i: Obj) => i.outside)"

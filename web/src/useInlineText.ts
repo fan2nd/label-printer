@@ -8,7 +8,7 @@ import {
   type Ref,
 } from "vue";
 import { binding } from "./tools";
-import type { Obj } from "./api";
+import { catalog, type Obj } from "./api";
 import type { View } from "./geometry";
 import type { Point } from "./useViewport";
 import { textGeometry, type EditLine } from "./textGeometry";
@@ -59,7 +59,7 @@ export function useInlineText(
     if (lines.length && (edit.key || !/[{}]/.test(p.art?.editSource)))
       return textGeometry(lines, rotation, view.value, p.art!.editSource);
     if (edit.value.trim()) return;
-    const size = field.font_size || 12;
+    const size = field.font_size ?? catalog.value!.defaultFontSize;
     const { x, y, w, h } = field;
     const left = x + w / 2,
       top = y + (h - size) / 2;

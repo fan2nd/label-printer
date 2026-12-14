@@ -127,6 +127,17 @@ const space = ref(false),
   panning = ref(false);
 function bitmapRect(l: Layer) {
   const { x, y, w, h } = toPaper(l.box, view.value);
+  if (l.item?.overflow) {
+    // The drag handles follow the box, but the raster may extend past it.
+    const f = l.item.field;
+    const [width, height] = f.rotation % 180 ? [f.h, f.w] : [f.w, f.h];
+    return {
+      x: x + Math.floor((w - width) / 2),
+      y: y + Math.floor((h - height) / 2),
+      width,
+      height,
+    };
+  }
   return { x, y, width: w, height: h };
 }
 function handles(l: Layer) {

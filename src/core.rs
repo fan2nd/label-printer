@@ -5,6 +5,14 @@ use std::{collections::BTreeMap, fmt::Write};
 use crate::stock::{dots_at, Model, DPI};
 pub use crate::stock::{MAX_MEDIA_LENGTH_DOTS, P2_HEAD_DOTS};
 pub const MAX_MEDIA_WIDTH_DOTS: u32 = P2_HEAD_DOTS;
+pub const DEFAULT_FONT_SIZE: u32 = 32;
+pub const MIN_FONT_SIZE: u32 = 16;
+
+fn read_font_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    // Keep zero invalid. Older templates may request smaller positive sizes.
+    Ok(Option::<u32>::deserialize(d)?.map(|n| if n == 0 { n } else { n.max(MIN_FONT_SIZE) }))
+}
+
 pub const MAX_BATCH: usize = 500;
 pub const MAX_FIELDS: usize = 24;
 pub(crate) const MAX_VALUE: usize = 4096;
@@ -72,7 +80,11 @@ pub struct Field {
     pub y: i64,
     pub w: u32,
     pub h: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "read_font_size",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub font_size: Option<u32>,
     #[serde(
         default,
@@ -103,7 +115,8 @@ impl Field {
 
     pub fn text_size(&self) -> u32 {
         self.font_size
-            .unwrap_or_else(|| (self.h.saturating_mul(4) / 5).clamp(1, 32))
+            .unwrap_or(DEFAULT_FONT_SIZE)
+            .max(MIN_FONT_SIZE)
     }
 }
 
@@ -544,7 +557,7 @@ pub(crate) fn validate_template(template: &Template) -> Result<(), String> {
             .any(|n| !(1..=MAX_MEDIA_WIDTH_DOTS).contains(&n))
         {
             return Err(format!(
-                "元素 {} 的字号或模块尺寸须在 1～{MAX_MEDIA_WIDTH_DOTS} 点之间。",
+                "元素 {} 的字号范围为 {MIN_FONT_SIZE}～{MAX_MEDIA_WIDTH_DOTS} 点，模块尺寸范围为 1～{MAX_MEDIA_WIDTH_DOTS} 点。",
                 idx + 1
             ));
         }
@@ -625,22 +638,6 @@ impl InkLine {
             carets,
         })
     }
-
-    // An unbreakable model wider than the box even at one dot must still
-    // stay in its region. Caret fractions are independent of this scaling.
-    fn constrain(&mut self, width: u32, height: u32) {
-        if self.w <= width && self.h <= height {
-            return;
-        }
-        let (w, h) = (self.w, self.h);
-        let scale = (width as f64 / w as f64).min(height as f64 / h as f64);
-        self.w = ((w as f64 * scale) as u32).max(1);
-        self.h = ((h as f64 * scale) as u32).max(1);
-        self.image = format!(
-            "<svg width='{}' height='{}' viewBox='0 0 {w} {h}'>{}</svg>",
-            self.w, self.h, self.image
-        );
-    }
 }
 
 /// Transform a line's tight bounds inside a rotated field into paper coordinates.
@@ -706,9 +703,8 @@ impl Artwork {
         if art.image.is_empty() {
             return Ok(art);
         }
-        if field.center_anchor
-            && matches!(field.kind, Kind::Text | Kind::Qr | Kind::Barcode)
-            && !field.fitted_text()
+        if field.fitted_text()
+            || (field.center_anchor && matches!(field.kind, Kind::Text | Kind::Qr | Kind::Barcode))
         {
             let (old_w, old_h) = field.footprint();
             let (w, h) = art.bounds.footprint();
@@ -722,9 +718,14 @@ impl Artwork {
             };
             art.bounds.x = centered(field.x, old_w, w)?;
             art.bounds.y = centered(field.y, old_h, h)?;
-            for line in &mut art.edit_lines {
-                line.rect[0] = line.rect[0].saturating_add(art.bounds.x - field.x);
-                line.rect[1] = line.rect[1].saturating_add(art.bounds.y - field.y);
+            for rect in art
+                .edit_lines
+                .iter_mut()
+                .map(|l| &mut l.rect)
+                .chain(art.lines.iter_mut().map(|l| &mut l.rect))
+            {
+                rect[0] = rect[0].saturating_add(art.bounds.x - field.x);
+                rect[1] = rect[1].saturating_add(art.bounds.y - field.y);
             }
         }
         let transform = match field.rotation {
@@ -774,13 +775,12 @@ impl Artwork {
         let mut available = height;
         if !detail.is_empty() {
             let heading_h = (height / 3).max(1);
-            let size = crate::text_layout::fit_size(&detail, (cap / 2).max(1), font, |size| {
+            let size = crate::text_layout::fit_size(&detail, cap / 2, font, |size| {
                 let (w, h) = measure_text(&detail, size, font)?;
                 Ok((w <= width && h <= heading_h).then_some(()))
             })?
-            .map_or(1, |(size, ())| size);
-            let mut heading = InkLine::paint(&detail, size, font, None)?;
-            heading.constrain(width, heading_h);
+            .map_or(MIN_FONT_SIZE, |(size, ())| size);
+            let heading = InkLine::paint(&detail, size, font, None)?;
             let gap = (height / 12).max(1);
             available = height.saturating_sub(heading.h + gap).max(1);
             lines.push((heading, true, gap));
@@ -793,21 +793,28 @@ impl Artwork {
         };
         let plan =
             crate::text_layout::fit(title, width, available, cap, font, &marks, part || !wrap)?;
-        if let Some(plan) = plan {
-            // The planner returns slices into the original, including duplicate
-            // words. Derive offsets from the slices, never by searching the text.
-            for line in plan.lines {
-                let start = editing.then(|| {
-                    let at = title.substr_range(line).unwrap().start;
-                    title[..at].encode_utf16().count()
-                });
-                let ink = InkLine::paint(line, plan.size, font, start)?;
-                lines.push((ink, false, plan.gap));
+        let plan = match plan {
+            Some(plan) => plan,
+            None => {
+                // Retain legal breaks when only the height overflows.
+                let wrap_at_floor = |w| {
+                    crate::text_layout::wrap(title, w, MIN_FONT_SIZE, font, &marks, part || !wrap)
+                };
+                match wrap_at_floor(width)? {
+                    Some(plan) => plan,
+                    None => wrap_at_floor(u32::MAX)?.expect("unbounded line width"),
+                }
             }
-        } else {
-            let mut ink = InkLine::paint(&title.replace('\n', " "), 1, font, editing.then_some(0))?;
-            ink.constrain(width, available);
-            lines.push((ink, false, 0));
+        };
+        // The planner returns slices into the original, including duplicate
+        // words. Derive offsets from the slices, never by searching the text.
+        for line in plan.lines {
+            let start = editing.then(|| {
+                let at = title.substr_range(line).unwrap().start;
+                title[..at].encode_utf16().count()
+            });
+            let ink = InkLine::paint(line, plan.size, font, start)?;
+            lines.push((ink, false, plan.gap));
         }
         Ok(lines)
     }
@@ -841,7 +848,13 @@ impl Artwork {
             *gap = 0;
         }
         let total = lines.iter().map(|(ink, _, gap)| ink.h + gap).sum::<u32>();
-        if !fitted {
+        if fitted {
+            // Keep the requested box intact. The bitmap can extend beyond it.
+            bounds.w = bounds
+                .w
+                .max(lines.iter().map(|(ink, _, _)| ink.w).max().unwrap_or(0));
+            bounds.h = bounds.h.max(total);
+        } else {
             bounds.h = total;
         }
         let mut y = bounds.h.saturating_sub(total) / 2;
@@ -1197,7 +1210,7 @@ mod tests {
         field.text = "稳压 3.3 V · 10 kΩ".into();
         field.font_size = Some(12);
         (field.x, field.y) = (4, 4);
-        let ink = crate::thermal_font::shape(&field.text, 12, None).unwrap();
+        let ink = crate::thermal_font::shape(&field.text, 16, None).unwrap();
         let row = Row::new();
         let (bounds, svg) = editor_art(field, &row, "", 0).unwrap();
         assert_eq!((bounds.w, bounds.h), (ink.width, ink.height));
@@ -1319,7 +1332,7 @@ mod tests {
         assert!(size(&field, "SS8050") < roomy);
         field.h = 112;
         field.font_size = Some(12);
-        assert_eq!(size(&field, "SS8050"), 12);
+        assert_eq!(size(&field, "SS8050"), 16);
         field.font_size = None;
         assert_eq!(size(&field, "SS8050"), roomy);
     }

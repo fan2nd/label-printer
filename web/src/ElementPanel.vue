@@ -90,7 +90,7 @@ const bodySize = computed<number | undefined>(
 );
 const headingSize = computed(() => lines.value.find((l) => l.heading)?.size);
 const fixedSize = computed(
-  () => current.value.font_size ?? currentItem.value?.field.font_size ?? 12,
+  () => current.value.font_size ?? cat.value!.defaultFontSize,
 );
 const positionOnly = computed(() =>
   current.value?.kind === "Line" || (current.value?.kind === "Text" && !fitted.value),
@@ -147,7 +147,7 @@ function setFitted(enabled: boolean) {
         center_anchor: !enabled,
         font_size: enabled
           ? undefined
-          : (bodySize.value ?? previousSizes.get(f) ?? 12),
+          : (bodySize.value ?? previousSizes.get(f) ?? cat.value!.defaultFontSize),
       },
       next,
       view.value,
@@ -156,6 +156,9 @@ function setFitted(enabled: boolean) {
 }
 function updateSize(e: Event) {
   const input = e.target as HTMLInputElement;
+  if (e.type === "change" && input.validity.rangeUnderflow) {
+    input.value = input.min;
+  }
   if (input.validity.valid) {
     current.value.font_size = input.value ? input.valueAsNumber : undefined;
   } else if (e.type === "change") {
@@ -304,7 +307,7 @@ async function applyBreaks(remember: boolean) {
             <input
               aria-label="字号"
               type="number"
-              min="1"
+              :min="cat!.minFontSize"
               max="384"
               required
               :value="fixedSize"
@@ -330,7 +333,7 @@ async function applyBreaks(remember: boolean) {
             <input
               aria-label="字号上限"
               type="number"
-              min="1"
+              :min="cat!.minFontSize"
               max="384"
               placeholder="不限"
               :value="current.font_size"

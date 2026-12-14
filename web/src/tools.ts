@@ -1,4 +1,4 @@
-import { uuid, type Obj } from "./api";
+import { catalog, uuid, type Obj } from "./api";
 export const contentHints: Record<string, string> = {
   Text: "输入文字",
   Qr: "输入二维码内容",
@@ -94,7 +94,7 @@ export function newField(
     rotation: ((4 - turns) % 4) * 90,
     stroke_dots: 1,
     filled: false,
-    ...(type === "Text" ? { font_size: 12 } : {}),
+    ...(type === "Text" ? { font_size: catalog.value!.defaultFontSize } : {}),
     ...(["Qr", "Barcode"].includes(type) ? { module_size: 2 } : {}),
     ...(["Text", "Qr", "Barcode"].includes(type)
       ? { center_anchor: true }
