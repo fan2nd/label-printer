@@ -18,7 +18,48 @@ use tokio::{
 use uuid::Uuid;
 mod mcp;
 mod print;
-pub const PORT: u16 = 17843;
+use std::{num::NonZeroU16, sync::OnceLock};
+
+static LISTEN_PORT: OnceLock<u16> = OnceLock::new();
+
+#[derive(Default, Deserialize, serde::Serialize)]
+struct Config {
+    port: Option<NonZeroU16>,
+    #[serde(flatten)]
+    additional: serde_json::Map<String, Value>,
+}
+
+fn http_url(host: &str, port: u16) -> String {
+    format!("http://{host}:{port}/")
+}
+
+fn config() -> Result<Config> {
+    storage::load("config.json")
+        .map_err(|e| format!("请检查 data/config.json，port 应为 1～65535 的整数。{e}"))
+}
+
+pub fn configured_port() -> Result<Option<NonZeroU16>> {
+    Ok(config()?.port)
+}
+
+pub fn save_port(port: NonZeroU16) -> Result<()> {
+    let mut settings = config()?;
+    settings.port = Some(port);
+    storage::save("config.json", &settings)
+}
+
+pub fn active_port() -> u16 {
+    *LISTEN_PORT.get().expect("web server has started")
+}
+
+fn url(host: &str) -> String {
+    http_url(host, active_port())
+}
+
+pub fn local_address() -> String {
+    url("localhost")
+}
+
 pub fn address() -> String {
     let host = hostname::get()
         .unwrap_or_default()
@@ -29,15 +70,24 @@ pub fn address() -> String {
     } else {
         ""
     };
-    format!("http://{host}{suffix}:{PORT}/")
+    url(&format!("{host}{suffix}"))
 }
 pub fn start() -> Result<()> {
-    let server = listener().map_err(|e| format!("无法监听打印端口 {PORT}，请检查端口占用。{e}"))?;
-    tokio::spawn(async move {
-        if let Err(e) = axum::serve(server, router()).await {
-            eprintln!("HTTP {e}")
-        }
-    });
+    let requested = configured_port()?;
+    let (port, servers) = bind_available(requested)
+        .map_err(|e| format!("无法监听打印端口，请检查 data/config.json。{e}"))?;
+    if requested.is_none() {
+        save_port(port)?;
+    }
+    let port = port.get();
+    LISTEN_PORT.set(port).map_err(|_| "打印服务已启动")?;
+    for server in servers {
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(server, router()).await {
+                eprintln!("HTTP {e}")
+            }
+        });
+    }
     Ok(())
 }
 fn router() -> Router {
@@ -405,24 +455,100 @@ fn import(p: &Value) -> Result<Value> {
         }
     }
 }
-fn listener() -> std::io::Result<TcpListener> {
+fn bind_available(
+    requested: Option<NonZeroU16>,
+) -> std::io::Result<(NonZeroU16, Vec<TcpListener>)> {
+    use std::io::ErrorKind::AddrInUse;
+    const FIRST: u32 = 10_000;
+    const COUNT: u32 = u16::MAX as u32 + 1 - FIRST;
+    let start = Uuid::new_v4().as_u128() as u32 % COUNT;
+    let candidates =
+        (0..COUNT).map(|i| NonZeroU16::new((FIRST + (start + i) % COUNT) as u16).unwrap());
+    for port in requested.into_iter().chain(candidates) {
+        match listeners(port.get()) {
+            Err(e) if e.kind() == AddrInUse => continue,
+            result => return result.map(|servers| (port, servers)),
+        }
+    }
+    Err(AddrInUse.into())
+}
+
+// On macOS a dual-stack socket can bind successfully even while another
+// process owns IPv4. Reserve both families before starting either server.
+fn listeners(port: u16) -> std::io::Result<Vec<TcpListener>> {
     use socket2::{Domain, Socket, Type};
-    let socket = Socket::new(Domain::IPV6, Type::STREAM, None).and_then(|s| {
-        s.set_only_v6(false)?;
-        Ok(s)
-    });
-    let (s, addr) = match socket {
-        Ok(s) => (s, std::net::SocketAddr::from(([0u16; 8], PORT))),
-        Err(_) => (
-            Socket::new(Domain::IPV4, Type::STREAM, None)?,
-            std::net::SocketAddr::from(([0u8; 4], PORT)),
-        ),
+    use std::net::SocketAddr;
+    // Darwin allows wildcard listeners with SO_REUSEADDR to overlap loopback.
+    #[cfg(target_os = "macos")]
+    drop(std::net::TcpListener::bind(("127.0.0.1", port))?);
+    let v4 = std::net::TcpListener::bind(SocketAddr::from(([0u8; 4], port)))?;
+    v4.set_nonblocking(true)?;
+    let mut servers = vec![TcpListener::from_std(v4)?];
+    if let Ok(v6) = Socket::new(Domain::IPV6, Type::STREAM, None) {
+        #[cfg(target_os = "macos")]
+        drop(std::net::TcpListener::bind(SocketAddr::from((
+            std::net::Ipv6Addr::LOCALHOST,
+            port,
+        )))?);
+        v6.set_only_v6(true)?;
+        v6.set_reuse_address(true)?;
+        v6.set_nonblocking(true)?;
+        let addr = SocketAddr::from(([0u16; 8], port));
+        match v6.bind(&addr.into()) {
+            Ok(()) => {
+                v6.listen(128)?;
+                servers.push(TcpListener::from_std(v6.into())?);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => (),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(servers)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn first_start_reserves_a_high_port_before_saving_it() {
+    let (port, servers) = bind_available(None).unwrap();
+    assert!(port.get() >= 10000);
+    let config = Config {
+        port: Some(port),
+        ..Config::default()
     };
-    s.set_reuse_address(true)?;
-    s.set_nonblocking(true)?;
-    s.bind(&addr.into())?;
-    s.listen(128)?;
-    TcpListener::from_std(s.into())
+    let saved: Config = serde_json::from_slice(&serde_json::to_vec(&config).unwrap()).unwrap();
+    assert_ne!(bind_available(saved.port).unwrap().0, port);
+    drop(servers);
+    assert_eq!(bind_available(saved.port).unwrap().0, port);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn occupied_port_falls_back_and_is_retried_after_release() {
+    for addr in ["0.0.0.0:0", "[::]:0", "127.0.0.1:0", "[::1]:0"] {
+        let busy = std::net::TcpListener::bind(addr).unwrap();
+        let wanted = NonZeroU16::new(busy.local_addr().unwrap().port()).unwrap();
+        let (port, servers) = bind_available(Some(wanted)).unwrap();
+        assert_ne!(wanted, port);
+        assert!(port.get() >= 10000);
+        assert!(servers
+            .iter()
+            .all(|s| s.local_addr().unwrap().port() == port.get()));
+        drop(busy);
+        assert_eq!(bind_available(Some(wanted)).unwrap().0, wanted);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn http_addresses_follow_the_configured_port() {
+    let c: Config = serde_json::from_str(r#"{"port":17843}"#).unwrap();
+    assert_eq!(
+        http_url("localhost", c.port.unwrap().get()),
+        "http://localhost:17843/"
+    );
+    for invalid in ["0", "65536", "-1", "1.5", r#""12345""#] {
+        assert!(serde_json::from_str::<Config>(&format!(r#"{{"port":{invalid}}}"#)).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -457,6 +583,7 @@ fn browser_fixture() {
         .unwrap()
         .block_on(async {
             let l = TcpListener::bind("127.0.0.1:18943").await.unwrap();
+            LISTEN_PORT.set(l.local_addr().unwrap().port()).unwrap();
             axum::serve(l, router()).await.unwrap();
         });
 }

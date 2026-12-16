@@ -22,6 +22,7 @@ default = ["desktop"]
 desktop = [
     "ble", "dep:socket2", "dep:axum", "dep:sha2", "dep:hostname", "dep:rusqlite",
     "dep:clap", "dep:rfd", "dep:tao", "dep:tray-icon", "dep:webbrowser",
+    "dep:objc2-app-kit", "dep:objc2-foundation",
 ]
 ble = ["dep:hidapi", "dep:btleplug", "dep:futures", "dep:tokio", "dep:dbus"]
 
@@ -59,6 +60,10 @@ calamine = { version = "0.38", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 dbus = { version = "0.9", features = ["vendored"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", optional = true, default-features = false, features = ["NSAlert", "NSButton", "NSTextField", "NSWindow", "NSApplication", "NSControl", "NSView", "NSResponder"] }
+objc2-foundation = { version = "0.3", optional = true, default-features = false, features = ["NSString", "NSGeometry"] }
 
 [profile.release]
 strip = true

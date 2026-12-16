@@ -2,9 +2,13 @@
 
 打印机所在的电脑运行一个 Rust 后台。Vue 3 + TypeScript 管理页编译进应用，其他电脑打开浏览器即可使用。德佟 P0 和 P2 的 USB、BLE、装纸、模板、预览和逐张回执由同一打印中心管理。
 
-在菜单栏选择「打开管理页面」，或访问 [本机管理页](http://localhost:17843/)。其他设备使用菜单里的「复制访问地址」，例如 [Mac mini 管理页](http://macmini.local:17843/)。若主机名无法解析，可改用主机 IP。关闭网页后队列继续运行，选择菜单栏「退出」才会停止后台。
+在菜单栏选择「打开管理页面」。其他设备使用菜单里的「复制访问地址」。若主机名无法解析，可改用主机 IP，保留端口。关闭网页后队列继续运行，选择菜单栏「退出 LabelPrinter」才会停止后台。
 
-**网络访问无需登录或配对。** HTTP 使用明文，所有能连接 TCP 17843 的设备都能读取任务、修改装纸和模板、发起打印。请留意网络可达范围。
+**网络访问无需登录或配对。** HTTP 使用明文，所有能连接监听端口的设备都能读取任务、修改装纸和模板、发起打印。请留意网络可达范围。
+
+首次启动没有指定端口时，程序在 10000～65535 中随机选择可用端口，绑定成功后写入应用同级的 `data/config.json`。以后优先使用该端口。遇到占用时临时另选可用高端口，原配置保持不变。文件内容无效时启动报错。
+
+macOS 菜单栏顶部显示在线设备数、待处理任务数和实际访问地址。「端口设置…」显示当前端口和下次启动端口。保存后重启应用生效。也可以手动设置 `{"port": 23456}`，有效范围为 1～65535。网页、WebSocket 和 MCP 共用端口。MCP 客户端使用菜单地址加 `mcp`，例如 `http://macmini.local:23456/mcp`。端口变化后需同步更新客户端。
 
 ## macOS 打包与部署
 
@@ -17,12 +21,12 @@ codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 ```
 
-只部署 `LabelPrinter.app`。将它复制到目标 Mac 上有写权限的目录，例如 `~/Applications/`。更新时等任务结束，退出应用和无头服务后替换整个应用包。用户模板、装纸记录、队列和编辑器设置位于应用包旁的 `data/`。更新前请核对旧版待发送任务，先备份 data。新版保留旧历史，不再转发旧中心的待发任务。
+只部署 `LabelPrinter.app`。将它复制到目标 Mac 上有写权限的目录，例如 `~/Applications/LabelPrinter/`。更新时等任务结束，退出应用和无头服务后替换整个应用包。用户模板、装纸记录、队列和编辑器设置位于应用包旁的 `data/`。更新前请核对旧版待发送任务，先备份 data。新版保留旧历史，不再转发旧中心的待发任务。
 
 在 Finder 双击后应用驻留菜单栏，首次使用蓝牙时允许访问。无需注册系统服务。可在终端为包内程序设置别名。
 
 ```sh
-alias LabelPrinter="$HOME/Applications/LabelPrinter.app/Contents/MacOS/LabelPrinter"
+alias LabelPrinter="$HOME/Applications/LabelPrinter/LabelPrinter.app/Contents/MacOS/LabelPrinter"
 LabelPrinter service devices
 ```
 
@@ -109,7 +113,7 @@ CLI 和任务 JSON 使用同一范围规则。例如 `--area 2,1,18,10` 对应 `
 
 管理页原位编辑时可在 `POST /api/preview` 中提供文字元素 UUID `edit_id`。对应元素的 `edit_lines` 提供每行的 UTF-16 起止位置、字号、纸面点坐标矩形和行内相对插入位置。选区和光标只在浏览器显示。
 
-管理页调用同源 `POST /api/{method}`，状态由 `/events` WebSocket 推送。HTTP MCP 地址为 `http://主机:17843/mcp`，支持 `catalog`、`devices`、`preview`、`print`、`job`。本机 Unix socket 为 `data/print-center.sock`，连接后读取首行 `LP1`，随后按行收发 JSON-RPC。
+管理页调用同源 `POST /api/{method}`，状态由 `/events` WebSocket 推送。HTTP MCP 地址为 `http://主机:端口/mcp`，支持 `catalog`、`devices`、`preview`、`print`、`job`。本机 Unix socket 为 `data/print-center.sock`，连接后读取首行 `LP1`，随后按行收发 JSON-RPC。
 
 先查询设备和目录，用 `model`、完整 `template`、`rows` 和从零开始的 `index` 预览。打印时传入设备 UUID `device`、新任务 UUID `job_id` 和预览返回的 `preview_id`。批量时设 `all: true` 和 `copies`。断线后使用 `job` 按 `id` 查询，原参数同号重试不会重复入队，改稿需换号。
 

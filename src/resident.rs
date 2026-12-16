@@ -33,14 +33,18 @@ pub fn run() -> Result<(), String> {
     }
 
     let menu = Menu::new();
+    let address = web::address();
     let status = MenuItem::new("正在扫描设备…", false, None);
     menu.append_items(&[
+        &status,
+        &MenuItem::new(&address, false, None),
+        &PredefinedMenuItem::separator(),
         &MenuItem::with_id("open", "打开管理页面", true, None),
         &MenuItem::with_id("copy", "复制访问地址", true, None),
+        #[cfg(target_os = "macos")]
+        &MenuItem::with_id("port", "端口设置…", true, None),
         &PredefinedMenuItem::separator(),
-        &status,
-        &PredefinedMenuItem::separator(),
-        &MenuItem::with_id("quit", "退出", true, None),
+        &MenuItem::with_id("quit", "退出 LabelPrinter", true, None),
     ])
     .map_err(|e| e.to_string())?;
     let tray = TrayIconBuilder::new()
@@ -58,14 +62,29 @@ pub fn run() -> Result<(), String> {
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             match event.id.as_ref() {
                 "open" => {
-                    if webbrowser::open(&format!("http://localhost:{}/", web::PORT)).is_err() {
-                        status.set_text("无法打开浏览器，请复制访问地址")
+                    if webbrowser::open(&web::local_address()).is_err() {
+                        status.set_text("无法打开浏览器，请复制访问地址");
+                        next = Instant::now() + Duration::from_secs(2);
                     }
                 }
                 "copy" => {
-                    if let Err(e) = copy_address() {
-                        status.set_text(e)
+                    status.set_text(match copy_address(&address) {
+                        Ok(()) => "地址已复制".to_string(),
+                        Err(e) => e,
+                    });
+                    next = Instant::now() + Duration::from_secs(2);
+                }
+                #[cfg(target_os = "macos")]
+                "port" => {
+                    match edit_port() {
+                        Ok(false) => continue,
+                        Ok(true) => status.set_text("已保存，重启 LabelPrinter 后生效"),
+                        Err(e) => {
+                            rfd::MessageDialog::new().set_title("端口设置失败").set_description(e)
+                                .set_level(rfd::MessageLevel::Error).show();
+                        }
                     }
+                    next = Instant::now() + Duration::from_secs(2);
                 }
                 "quit" => {
                     *flow = ControlFlow::Exit;
@@ -94,7 +113,7 @@ pub fn run() -> Result<(), String> {
         }
     })
 }
-fn copy_address() -> Result<(), String> {
+fn copy_address(address: &str) -> Result<(), String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
     let mut cmd = Command::new(if cfg!(target_os = "macos") {
@@ -117,10 +136,44 @@ fn copy_address() -> Result<(), String> {
         .stdin
         .take()
         .ok_or("剪贴板不可用")?
-        .write_all(web::address().as_bytes())
+        .write_all(address.as_bytes())
         .map_err(|_| "复制失败")?;
     if !child.wait().map_err(|_| "复制失败")?.success() {
         return Err("复制失败".into());
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn edit_port() -> Result<bool, String> {
+    use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSTextField};
+    use objc2_foundation::{MainThreadMarker, NSSize, NSString};
+    let mtm = MainThreadMarker::new().ok_or("请在主线程打开端口设置")?;
+    let active = web::active_port();
+    let mut value = web::configured_port()?
+        .map(|port| port.to_string())
+        .unwrap_or_default();
+    let mut hint = "重启后生效。端口被占用时自动改用 10000 以上的可用端口。";
+    loop {
+        let dialog = NSAlert::new(mtm);
+        dialog.setMessageText(&NSString::from_str("端口设置"));
+        dialog.setInformativeText(&NSString::from_str(&format!(
+            "当前端口 {active}。{hint}\n\n下次启动端口（1～65535）"
+        )));
+        let field = NSTextField::textFieldWithString(&NSString::from_str(&value), mtm);
+        field.setFrameSize(NSSize::new(300., 24.));
+        dialog.setAccessoryView(Some(&field));
+        dialog.window().setInitialFirstResponder(Some(&field));
+        dialog.addButtonWithTitle(&NSString::from_str("保存"));
+        dialog.addButtonWithTitle(&NSString::from_str("取消"));
+        if dialog.runModal() != NSAlertFirstButtonReturn {
+            return Ok(false);
+        }
+        value = field.stringValue().to_string();
+        if let Ok(port) = value.trim().parse() {
+            web::save_port(port)?;
+            return Ok(true);
+        }
+        hint = "请输入 1～65535 之间的整数。";
+    }
 }
