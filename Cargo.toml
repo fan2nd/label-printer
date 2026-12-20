@@ -43,13 +43,13 @@ csv = "1.4"
 png = "0.17"
 base64 = "0.22"
 unicode-segmentation = "1"
-flate2 = "1"
+harfrust = "0.12"
 freetype-rs = { version = "0.38", features = ["bundled"] }
 qrcode = { version = "0.14", default-features = false }
 barcoders = "2.0"
 tempfile = "3"
 roxmltree = "0.21"
-resvg = { version = "0.49", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
+resvg = { version = "0.49", default-features = false, features = ["raster-images"] }
 rfd = { version = "0.17", optional = true }
 hidapi = { version = "2.6.6", optional = true }
 btleplug = { version = "0.13.5", optional = true }

@@ -86,12 +86,6 @@ pub struct Field {
         skip_serializing_if = "Option::is_none"
     )]
     pub font_size: Option<u32>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::storage::deserialize_font_family"
-    )]
-    pub font_family: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub module_size: Option<u32>,
 }
@@ -318,7 +312,6 @@ impl Template {
                     id: uuid::Uuid::new_v4(),
                     picture: None,
                     kind: Kind::Text,
-                    font_family: None,
                     font_size: Some(22),
                     module_size: None,
                     text: "物料 {seq}".into(),
@@ -340,7 +333,6 @@ impl Template {
                     id: uuid::Uuid::new_v4(),
                     picture: None,
                     kind: Kind::Barcode,
-                    font_family: None,
                     font_size: None,
                     module_size: Some(2),
                     text: "P-{seq}".into(),
@@ -362,7 +354,6 @@ impl Template {
                     id: uuid::Uuid::new_v4(),
                     picture: None,
                     kind: Kind::Qr,
-                    font_family: None,
                     font_size: None,
                     module_size: Some(4),
                     text: "P-{seq}".into(),
@@ -581,7 +572,6 @@ pub(crate) use crate::thermal_font::measure as measure_text;
 pub(crate) struct PrintedLine {
     pub text: String,
     pub size: u32,
-    pub font: Option<String>,
     pub rect: [i64; 4],
     pub heading: bool,
 }
@@ -610,12 +600,7 @@ struct InkLine {
 }
 
 impl InkLine {
-    fn paint(
-        text: &str,
-        size: u32,
-        font: Option<&str>,
-        start: Option<usize>,
-    ) -> Result<Self, String> {
+    fn paint(text: &str, size: u32, start: Option<usize>) -> Result<Self, String> {
         let (w, h, image, carets) = if text.trim().is_empty() {
             let stops = if start.is_some() {
                 vec![0.5; text.encode_utf16().count() + 1]
@@ -624,7 +609,7 @@ impl InkLine {
             };
             (0, size, String::new(), stops)
         } else {
-            let ink = crate::thermal_font::shape_line(text, size, font, start.is_some())?;
+            let ink = crate::thermal_font::shape_line(text, size, start.is_some())?;
             let image = crate::picture::monochrome_image(ink.width, ink.height, &ink.ink)?;
             (ink.width, ink.height, image, ink.carets)
         };
@@ -658,7 +643,7 @@ fn line_paper_rect(f: &Field, x: u32, y: u32, w: u32, h: u32) -> [i64; 4] {
 
 #[cfg(test)]
 fn text_dimensions(content: &str, font_size: u32) -> Result<(u32, u32), String> {
-    measure_text(content, font_size, None)
+    measure_text(content, font_size)
 }
 
 pub(crate) fn xml_text(s: &str) -> String {
@@ -768,19 +753,18 @@ impl Artwork {
             }
         };
         let (width, height) = (inset(field.w), inset(field.h));
-        let font = field.font_family.as_deref();
         // A missing cap in automatic mode is distinct from a missing fixed size.
         let cap = field.font_size.unwrap_or(MAX_MEDIA_WIDTH_DOTS);
         let mut lines = Vec::new();
         let mut available = height;
         if !detail.is_empty() {
             let heading_h = (height / 3).max(1);
-            let size = crate::text_layout::fit_size(&detail, cap / 2, font, |size| {
-                let (w, h) = measure_text(&detail, size, font)?;
+            let size = crate::text_layout::fit_size(cap / 2, |size| {
+                let (w, h) = measure_text(&detail, size)?;
                 Ok((w <= width && h <= heading_h).then_some(()))
             })?
             .map_or(MIN_FONT_SIZE, |(size, ())| size);
-            let heading = InkLine::paint(&detail, size, font, None)?;
+            let heading = InkLine::paint(&detail, size, None)?;
             let gap = (height / 12).max(1);
             available = height.saturating_sub(heading.h + gap).max(1);
             lines.push((heading, true, gap));
@@ -791,15 +775,13 @@ impl Artwork {
         } else {
             Vec::new()
         };
-        let plan =
-            crate::text_layout::fit(title, width, available, cap, font, &marks, part || !wrap)?;
+        let plan = crate::text_layout::fit(title, width, available, cap, &marks, part || !wrap)?;
         let plan = match plan {
             Some(plan) => plan,
             None => {
                 // Retain legal breaks when only the height overflows.
-                let wrap_at_floor = |w| {
-                    crate::text_layout::wrap(title, w, MIN_FONT_SIZE, font, &marks, part || !wrap)
-                };
+                let wrap_at_floor =
+                    |w| crate::text_layout::wrap(title, w, MIN_FONT_SIZE, &marks, part || !wrap);
                 match wrap_at_floor(width)? {
                     Some(plan) => plan,
                     None => wrap_at_floor(u32::MAX)?.expect("unbounded line width"),
@@ -813,7 +795,7 @@ impl Artwork {
                 let at = title.substr_range(line).unwrap().start;
                 title[..at].encode_utf16().count()
             });
-            let ink = InkLine::paint(line, plan.size, font, start)?;
+            let ink = InkLine::paint(line, plan.size, start)?;
             lines.push((ink, false, plan.gap));
         }
         Ok(lines)
@@ -827,7 +809,6 @@ impl Artwork {
         } else {
             let size = field.text_size();
             let gap = (size / 7).max(1);
-            let font = field.font_family.as_deref();
             bounds.font_size = Some(size);
             let mut lines = Vec::new();
             let mut started = false;
@@ -836,7 +817,7 @@ impl Artwork {
                     let at = content.substr_range(text).unwrap().start;
                     content[..at].encode_utf16().count()
                 });
-                let ink = InkLine::paint(text, size, font, start)?;
+                let ink = InkLine::paint(text, size, start)?;
                 // Leading blank rows use the original line height without gaps.
                 started |= !ink.image.is_empty();
                 lines.push((ink, false, if started { gap } else { 0 }));
@@ -894,7 +875,6 @@ impl Artwork {
                 printed.push(PrintedLine {
                     size: ink.size,
                     text: ink.text,
-                    font: bounds.font_family.clone(),
                     rect: line_paper_rect(&bounds, x, y, ink.w, ink.h),
                     heading,
                 });
@@ -1210,7 +1190,7 @@ mod tests {
         field.text = "稳压 3.3 V · 10 kΩ".into();
         field.font_size = Some(12);
         (field.x, field.y) = (4, 4);
-        let ink = crate::thermal_font::shape(&field.text, 16, None).unwrap();
+        let ink = crate::thermal_font::shape(&field.text, 16).unwrap();
         let row = Row::new();
         let (bounds, svg) = editor_art(field, &row, "", 0).unwrap();
         assert_eq!((bounds.w, bounds.h), (ink.width, ink.height));
@@ -1680,7 +1660,6 @@ mod tests {
                 id: uuid::Uuid::new_v4(),
                 picture: None,
                 kind: Kind::Text,
-                font_family: None,
                 font_size: Some(22),
                 module_size: None,
                 text: "{a}".into(),

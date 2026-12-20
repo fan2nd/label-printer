@@ -45,11 +45,6 @@ watch(selected, () => {
   source.value = false;
   focus.value = false;
 });
-const automaticFontHint =
-  "默认组合 · 中文用文泉驿点阵宋体，英文和数字用 Terminus";
-function fontLabel(family: string) {
-  return family === "WenQuanYi Bitmap Song" ? "文泉驿点阵宋体" : family;
-}
 const draft = computed(() =>
   props.draft?.id === current.value?.id ? props.draft : undefined,
 );
@@ -256,26 +251,6 @@ async function applyBreaks(remember: boolean) {
           <strong>排版</strong>
           <small>全部记录</small>
         </div>
-        <select
-          aria-label="字体"
-          :title="current.font_family || automaticFontHint"
-          v-model="current.font_family"
-        >
-          <optgroup label="默认组合 · 中文与英数">
-            <option :value="undefined">{{ cat?.font }}</option>
-          </optgroup>
-          <option
-            v-if="
-              current.font_family && !cat?.fonts.includes(current.font_family)
-            "
-            :value="current.font_family"
-          >
-            {{ current.font_family }}
-          </option>
-          <option v-for="f in cat?.fonts" :key="f" :value="f">
-            {{ fontLabel(f) }}
-          </option>
-        </select>
         <div class="size-row">
           <div v-if="part" class="part-size">
             <span>自动字号</span>

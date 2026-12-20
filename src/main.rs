@@ -4,7 +4,6 @@
 )]
 
 mod area;
-mod bitmap_font;
 #[cfg(feature = "ble")]
 mod ble_connection;
 mod breaks;

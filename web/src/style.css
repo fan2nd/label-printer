@@ -841,9 +841,6 @@ header .paper-info {
   gap: inherit;
   font-variant-numeric: tabular-nums;
 }
-.font-settings select {
-  text-overflow: ellipsis;
-}
 .size-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 6.25em;

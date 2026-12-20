@@ -176,7 +176,6 @@ mod tests {
             w: 84,
             h: 84,
             module_size: Some(4),
-            font_family: None,
             font_size: None,
         }
     }

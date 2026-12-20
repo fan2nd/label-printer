@@ -188,17 +188,6 @@ struct ImportPayload {
     elements: Vec<Field>,
 }
 
-/// A missing family selects the script-aware default. Migrate at the shared
-/// field boundary so opening a template requires no write to its source file.
-pub(crate) fn deserialize_font_family<'de, D: serde::Deserializer<'de>>(
-    input: D,
-) -> Result<Option<String>, D::Error> {
-    let family = Option::<String>::deserialize(input)?;
-    Ok(family.filter(|name| {
-        name != crate::raster::LABEL_FONT && !crate::raster::is_retired_family(name)
-    }))
-}
-
 fn resolve_media_id(media: &mut Media) {
     if media.id.is_nil() {
         media.id = crate::core::builtin_media()
@@ -454,41 +443,31 @@ mod tests {
     }
 
     #[test]
-    fn old_font_names_resolve_to_automatic_without_touching_source_or_manual_choices() {
+    fn old_fonts_are_ignored_without_rewriting_the_source() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("old.json");
-        let mut template = Template::example();
-        let text = template.elements[0].clone();
-        template.elements = [
+        let template = Template::example();
+        for family in [
             "Cubic 11",
             "俐方體11號",
-            "俐方体11号",
-            crate::raster::LABEL_FONT,
+            "WQY + Terminus",
             "WenQuanYi Bitmap Song",
             "Terminus",
             "JetBrains Mono",
-        ]
-        .into_iter()
-        .map(|family| Field {
-            id: uuid::Uuid::new_v4(),
-            font_family: Some(family.to_owned()),
-            ..text.clone()
-        })
-        .collect();
-        let original = json!({
-            "format": TEMPLATE_FORMAT, "version": TEMPLATE_VERSION, "template": template
-        })
-        .to_string();
-        fs::write(&file, &original).unwrap();
-        for field in &mut template.elements[..4] {
-            field.font_family = None;
+        ] {
+            let mut input = json!({
+                "format": TEMPLATE_FORMAT, "version": TEMPLATE_VERSION, "template": template
+            });
+            input["template"]["elements"][0]["font_family"] = json!(family);
+            let original = input.to_string();
+            fs::write(&file, &original).unwrap();
+            let migrated = import_template(&file).unwrap();
+            assert_eq!(migrated, template);
+            assert_eq!(fs::read_to_string(&file).unwrap(), original);
+            let saved = serde_json::to_value(&migrated).unwrap();
+            assert!(saved["elements"][0].get("font_family").is_none());
+            assert_eq!(serde_json::from_value::<Template>(saved).unwrap(), template);
         }
-        let migrated = import_template(&file).unwrap();
-        assert_eq!(migrated, template);
-        assert_eq!(fs::read_to_string(&file).unwrap(), original);
-        let saved = serde_json::to_value(&migrated).unwrap();
-        assert!(saved["elements"][0].get("font_family").is_none());
-        assert_eq!(serde_json::from_value::<Template>(saved).unwrap(), template);
     }
 
     #[test]

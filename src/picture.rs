@@ -75,7 +75,6 @@ pub fn import(path: &Path, view_size: (u32, u32)) -> Result<Field, String> {
         y: 0,
         w,
         h,
-        font_family: None,
         font_size: None,
         module_size: None,
         picture: Some(Picture {

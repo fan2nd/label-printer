@@ -2,120 +2,11 @@ use crate::core::{Media, P2_HEAD_DOTS};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use resvg::{
     tiny_skia::{Pixmap, Transform},
-    usvg::{fontdb, Options, Tree},
+    usvg::{Options, Tree},
 };
-use std::sync::{Arc, OnceLock};
-
-pub const LABEL_FONT: &str = "WQY + Terminus";
-
-/// Legacy names are accepted only for reading templates and filtering installed fonts.
-pub(crate) fn is_retired_family(name: &str) -> bool {
-    let name = name.trim();
-    name.eq_ignore_ascii_case("Cubic 11")
-        || name.eq_ignore_ascii_case("Cubic11")
-        || matches!(
-            name,
-            "俐方體11號" | "俐方體11号" | "俐方体11号" | "俐方体11號"
-        )
-}
-
-pub(crate) fn system_face(db: &fontdb::Database, name: &str) -> Option<fontdb::ID> {
-    let family = match name {
-        "sans-serif" => fontdb::Family::SansSerif,
-        "serif" => fontdb::Family::Serif,
-        "monospace" => fontdb::Family::Monospace,
-        "cursive" => fontdb::Family::Cursive,
-        "fantasy" => fontdb::Family::Fantasy,
-        _ => fontdb::Family::Name(name),
-    };
-    db.query(&fontdb::Query {
-        families: &[family],
-        ..Default::default()
-    })
-}
-
-pub(crate) fn resolved_family(family: Option<&str>) -> &str {
-    let Some(name) = family else {
-        return LABEL_FONT;
-    };
-    if name == LABEL_FONT || is_retired_family(name) {
-        return LABEL_FONT;
-    }
-    if crate::bitmap_font::Family::named(name).is_some() || system_face(&fonts(), name).is_some() {
-        return name;
-    }
-    LABEL_FONT
-}
-
-pub(crate) fn fonts() -> Arc<fontdb::Database> {
-    static FONTS: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
-    FONTS
-        .get_or_init(|| {
-            let mut db = fontdb::Database::new();
-            db.load_system_fonts();
-            let retired = db
-                .faces()
-                .filter(|face| face.families.iter().any(|(n, _)| is_retired_family(n)))
-                .map(|face| face.id)
-                .collect::<Vec<_>>();
-            for id in retired {
-                db.remove_face(id)
-            }
-            // Prefer fonts with Chinese glyphs. USVG can resolve additional faces
-            // from the same system font database when a glyph is missing.
-            let family = [
-                "Microsoft YaHei",
-                "PingFang SC",
-                "Noto Sans CJK SC",
-                "WenQuanYi Zen Hei",
-                "Arial",
-                "DejaVu Sans",
-            ]
-            .into_iter()
-            .find(|name| {
-                db.faces()
-                    .any(|f| f.families.iter().any(|(n, _)| n == name))
-            })
-            .or_else(|| {
-                db.faces()
-                    .next()
-                    .and_then(|f| f.families.first())
-                    .map(|(s, _)| s.as_str())
-            })
-            .map(str::to_owned);
-            if let Some(family) = family {
-                db.set_sans_serif_family(family);
-            }
-            Arc::new(db)
-        })
-        .clone()
-}
-
-pub(crate) fn font_families() -> &'static [String] {
-    static FAMILIES: OnceLock<Vec<String>> = OnceLock::new();
-    FAMILIES.get_or_init(|| {
-        let db = fonts();
-        let mut names: Vec<_> = db
-            .faces()
-            .filter_map(|f| f.families.first())
-            .map(|(name, _)| name)
-            .filter(|name| !name.starts_with('.'))
-            .cloned()
-            .collect();
-        names.sort();
-        names.dedup();
-        use crate::bitmap_font::{Family, TERMINUS_NAME, WQY_NAME};
-        names.retain(|name| Family::named(name).is_none() && name != LABEL_FONT);
-        names.splice(0..0, [WQY_NAME.into(), TERMINUS_NAME.into()]);
-        names
-    })
-}
 
 pub(crate) fn ink_mask(svg: &str) -> Result<Vec<bool>, String> {
-    let options = Options {
-        fontdb: fonts(),
-        ..Options::default()
-    };
+    let options = Options::default();
     let tree = Tree::from_str(svg, &options).map_err(|_| "无法解析元素图像。")?;
     let size = tree.size().to_int_size();
     let mut pix = Pixmap::new(size.width(), size.height()).ok_or("无法分配元素图像。")?;
@@ -199,7 +90,7 @@ pub fn range_label(model: crate::stock::Model, m: &Media) -> Result<Vec<u8>, Str
     } else {
         format!("{model:?}")
     };
-    let label = crate::thermal_font::shape(&title, 12, Some(LABEL_FONT))?;
+    let label = crate::thermal_font::shape(&title, 12)?;
     if label.width <= w.saturating_sub(2 * (w.saturating_sub(48) / 2).min(10 * step))
         && label.height <= h
     {
@@ -256,10 +147,7 @@ pub(crate) fn pack_rotated(
 ) -> Result<Vec<u8>, String> {
     media.validate()?;
     let (along, across) = media.canvas_size();
-    let opts = Options {
-        fontdb: fonts(),
-        ..Default::default()
-    };
+    let opts = Options::default();
     let tree = Tree::from_str(svg, &opts).map_err(|_| "标签无法生成打印图像。")?;
     let size = tree.size();
     if size.width() != along as f32 || size.height() != across as f32 {
