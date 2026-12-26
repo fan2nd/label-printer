@@ -2,13 +2,13 @@ use super::*;
 fn tools() -> Value {
     let mut list = vec![];
     for (name,description,required) in [
- ("catalog","查询纸型、模板及预设变量",vec![]),
+ ("catalog","查询纸型和用户保存的模板",vec![]),
  ("devices","查询打印机、装纸、USB 和 BLE 状态",vec![]),
  ("preview","按打印点阵预览，index 从零开始",vec!["model","template"]),
  ("print","提交打印。重试使用相同 job_id 和参数。all 为 true 时打印全部记录，否则仅打印 index 一张。",vec!["job_id","device","model","template"]),
  ("job","查询任务和逐张链路、设备回执",vec!["id"])]{
  let props=match name{
- "preview"|"print"=>json!({"model":{"enum":["P0","P2"]},"template":{"type":"object","description":"来自 catalog 的完整 template"},"rows":{"type":"array","items":{"type":"object","additionalProperties":{"type":"string"}}},"index":{"type":"integer","minimum":0},"job_id":{"type":"string","format":"uuid"},"device":{"type":"string","format":"uuid"},"preview_id":{"type":"string"},"transport":{"enum":["usb","ble"]},"copies":{"type":"integer","minimum":1},"all":{"type":"boolean"}}),
+ "preview"|"print"=>json!({"model":{"enum":["P0","P2"]},"template":{"type":"object","description":"完整的模板对象，可从 catalog 的 templates 中选取"},"rows":{"type":"array","items":{"type":"object","additionalProperties":{"type":"string"}}},"index":{"type":"integer","minimum":0},"job_id":{"type":"string","format":"uuid"},"device":{"type":"string","format":"uuid"},"preview_id":{"type":"string"},"transport":{"enum":["usb","ble"]},"copies":{"type":"integer","minimum":1},"all":{"type":"boolean"}}),
  "job"=>json!({"id":{"type":"string","format":"uuid"}}),_=>json!({})};
  list.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":props,"required":required}}))
  }

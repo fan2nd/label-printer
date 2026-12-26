@@ -41,22 +41,29 @@ pub(super) fn render(r: &Request, media: &Media, model: Model) -> Result<Page> {
 mod tests {
     use super::*;
     #[test]
-    fn fixed_p0_template_matches_editor_pixels_and_keeps_left_strip() {
-        let preset = crate::storage::presets()
-            .iter()
-            .find(|p| p.template.name == "P0 元器件 · 左侧 18 mm")
-            .unwrap();
-        let t = &preset.template;
+    fn user_template_matches_editor_pixels_and_masks_outside_ink() {
+        let mut t = crate::area::fitted_p0_template("left=18".parse().unwrap());
+        let mut outside = t.elements[0].clone();
+        outside.id = Uuid::new_v4();
+        outside.x = 160;
+        outside.w = 64;
+        outside.text = "X".into();
+        t.elements.push(outside);
         let r: Request = serde_json::from_value(
-            serde_json::json!({"job_id":Uuid::new_v4(),"template":t,"fields":preset.values}),
+            serde_json::json!({"job_id":Uuid::new_v4(),"template":t,"fields":{"名称":"A27"}}),
         )
         .unwrap();
         let page = render(&r, &t.media, Model::P0).unwrap();
-        let svg = crate::core::render_svg(t, &preset.values, &r.sequence).unwrap();
+        let svg = crate::core::render_svg(&t, &r.fields, &r.sequence).unwrap();
         assert_eq!(
             page.pixels,
             Model::P0.rasterize_in_area(&svg, &t.media, t.area).unwrap()
         );
-        assert!(page.pixels.iter().any(|&b| b != 0));
+        let stride = Model::P0.head_dots().unwrap().div_ceil(8) as usize;
+        let end = 144 * stride;
+        let full = Model::P0.rasterize(&svg, &t.media).unwrap();
+        assert!(full[end..].iter().any(|b| *b != 0));
+        assert!(page.pixels[..end].iter().any(|b| *b != 0));
+        assert!(page.pixels[end..].iter().all(|b| *b == 0));
     }
 }

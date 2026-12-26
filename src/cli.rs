@@ -32,7 +32,7 @@ enum Command {
     Service(crate::service::Args),
     /// 列出内置耗材规格
     Media,
-    /// 列出桌面端保存的本机模板
+    /// 列出打印中心保存的用户模板
     Templates,
     /// 生成单张标签的点阵 PNG
     Preview {
@@ -66,7 +66,7 @@ pub(crate) struct Content {
     /// 指定阅读方向上的打印范围，例如 full、left=18 或 x,y,width,height（毫米）
     #[arg(long)]
     area: Option<crate::area::PrintArea>,
-    /// 读取桌面端导出的 JSON 模板
+    /// 读取管理页导出的 JSON 模板
     #[arg(long)]
     template: Option<PathBuf>,
     /// 按名称读取本机模板
@@ -108,16 +108,10 @@ impl Content {
         }
         let mut template = match (template_path, saved_name) {
             (Some(path), None) => storage::import_template(&path)?,
-            (None, Some(name)) => {
-                if let Some(t) = storage::templates()?.into_iter().find(|t| t.name == name) {
-                    t
-                } else if let Some(p) = storage::presets().iter().find(|p| p.template.name == name)
-                {
-                    p.template.clone()
-                } else {
-                    return Err(format!("找不到模板 {name}。"));
-                }
-            }
+            (None, Some(name)) => storage::templates()?
+                .into_iter()
+                .find(|t| t.name == name)
+                .ok_or_else(|| format!("找不到模板 {name}。"))?,
             _ => return Err("请选择 --template 或 --saved。".into()),
         };
         if let Some(region) = area {
@@ -146,13 +140,7 @@ pub fn run() -> Result<(), String> {
             }
         }
         Command::Templates => {
-            let mut entries = storage::templates()?;
-            for p in storage::presets() {
-                if !entries.iter().any(|t| t.name == p.template.name) {
-                    entries.push(p.template.clone());
-                }
-            }
-            for t in entries {
+            for t in storage::templates()? {
                 println!(
                     "{}\t{}x{} mm\t{} 个元素",
                     t.name,

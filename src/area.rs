@@ -239,6 +239,23 @@ impl FromStr for PrintArea {
 }
 
 #[cfg(all(test, feature = "desktop"))]
+pub(crate) fn fitted_p0_template(area: PrintArea) -> crate::core::Template {
+    let media = Media::for_model(Model::P0);
+    let rect = area.paper_rect(&media, Model::P0).unwrap();
+    let field = serde_json::from_value(serde_json::json!({
+        "kind": "Text", "text": "{名称}", "auto_size": true,
+        "x": rect.x, "y": rect.y, "w": rect.w, "h": rect.h
+    }))
+    .unwrap();
+    crate::core::Template {
+        media,
+        area,
+        elements: vec![field],
+        ..Default::default()
+    }
+}
+
+#[cfg(all(test, feature = "desktop"))]
 mod tests {
     use super::*;
     #[test]
@@ -285,13 +302,8 @@ mod tests {
         }
     }
     #[test]
-    fn task_window_overrides_part_template_and_survives_export() {
-        let t = crate::storage::presets()
-            .iter()
-            .find(|p| p.template.name == "P0 元器件 · 左侧 18 mm")
-            .unwrap()
-            .template
-            .clone();
+    fn task_window_overrides_fitted_text_box_and_survives_export() {
+        let t = fitted_p0_template("left=18".parse().unwrap());
         let media = t.media.clone();
         assert_eq!(
             t.area.paper_rect(&media, Model::P0).unwrap(),
@@ -305,7 +317,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("parts.json");
         crate::storage::export_template(&file, &t).unwrap();
-        let mut t = crate::storage::import_template(&file).unwrap();
+        let imported = crate::storage::import_template(&file).unwrap();
+        assert_eq!(imported, t);
+        let mut t = imported;
         let mut moved = t.elements[0].clone();
         moved.id = uuid::Uuid::new_v4();
         moved.x += 3;

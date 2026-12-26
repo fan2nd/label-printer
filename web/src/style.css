@@ -938,14 +938,12 @@ header .paper-info {
   height: auto;
   min-height: 42px;
   text-align: left;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
   border: 0;
   white-space: normal;
+  overflow-wrap: anywhere;
 }
-.template-list small {
-  white-space: nowrap;
+.template-list button:focus-visible {
+  outline-offset: -2px;
 }
 .icons {
   display: grid;

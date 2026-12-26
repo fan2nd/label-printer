@@ -53,7 +53,7 @@ pub struct Field {
     /// Optional second-line variables for a centered, auto-sized text block.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub detail_fields: Vec<String>,
-    /// Fit ordinary text within the stored field. Component presets already fit their title and detail.
+    /// Fit ordinary text within the stored field. Text with detail fields always fits both lines.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_size: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

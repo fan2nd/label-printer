@@ -74,48 +74,6 @@ pub fn available_name(base: &str, templates: &[Template]) -> String {
     }
 }
 
-pub struct Preset {
-    pub template: Template,
-    pub values: crate::core::Row,
-}
-
-pub fn presets() -> &'static [Preset] {
-    #[derive(Deserialize)]
-    struct Entry {
-        #[serde(default)]
-        area: crate::area::PrintArea,
-        name: String,
-        id: uuid::Uuid,
-        media_id: uuid::Uuid,
-        values: crate::core::Row,
-        elements: Vec<Field>,
-    }
-    static LIBRARY: std::sync::OnceLock<Vec<Preset>> = std::sync::OnceLock::new();
-    LIBRARY.get_or_init(|| {
-        let entries: Vec<Entry> = serde_json::from_str(include_str!("../assets/templates.json"))
-            .expect("内置模板格式错误");
-        entries
-            .into_iter()
-            .map(|entry| {
-                let (_, media, _) = crate::core::builtin_media()
-                    .iter()
-                    .find(|(_, media, _)| media.id == entry.media_id)
-                    .expect("内置模板引用了未知耗材");
-                Preset {
-                    template: Template {
-                        area: entry.area,
-                        id: entry.id,
-                        name: entry.name,
-                        media: media.clone(),
-                        elements: entry.elements,
-                    },
-                    values: entry.values,
-                }
-            })
-            .collect()
-    })
-}
-
 pub fn templates() -> Result<Vec<Template>, String> {
     let mut items: Vec<Template> = load("templates.json")?;
     let migrate = items.iter().any(|t| t.id.is_nil() || t.media.id.is_nil());
@@ -321,20 +279,20 @@ mod tests {
     #[test]
     fn catalog_ids_are_unique_and_copies_keep_their_stock() {
         let mut ids = std::collections::HashSet::new();
-        for (_, m, _) in crate::core::builtin_media() {
-            assert!(ids.insert(m.id));
-        }
-        for p in presets() {
-            let t = &p.template;
-            assert!(ids.insert(t.id));
-            for f in &t.elements {
-                assert!(ids.insert(f.id));
-            }
-            let copy = t.duplicate();
-            assert_eq!(copy.media.id, t.media.id);
-            assert!(ids.insert(copy.id));
-            for f in copy.elements {
-                assert!(ids.insert(f.id));
+        for (_, media, _) in crate::core::builtin_media() {
+            assert!(ids.insert(media.id));
+            let original = Template {
+                media: media.clone(),
+                ..Template::example()
+            };
+            let copy = original.duplicate();
+            assert_eq!(copy.media, original.media);
+            assert_eq!(copy.elements.len(), original.elements.len());
+            for t in [original, copy] {
+                assert!(ids.insert(t.id));
+                for f in t.elements {
+                    assert!(ids.insert(f.id));
+                }
             }
         }
         assert!(!ids.contains(&uuid::Uuid::nil()));
@@ -342,80 +300,63 @@ mod tests {
 
     #[cfg(feature = "desktop")]
     #[test]
-    fn parts_fit_each_record_and_left_presets_leave_the_tail_blank() {
-        use crate::core::{render_svg, Row};
+    fn user_text_fits_each_record_with_optional_details_and_print_area() {
+        use crate::core::{render_svg, Artwork, Row, MIN_FONT_SIZE};
         use crate::device::Model;
-        for preset in presets()
-            .iter()
-            .filter(|p| p.template.name.starts_with("P0 元器件"))
-        {
-            let t = &preset.template;
-            let region = t.elements[0].w as usize;
-            let long = "LongPartNumber".repeat(10);
-            for (model, brand, kind) in [
-                ("RP2354A", "", ""),
-                ("24 MHz", "YXC", "XTAL"),
-                ("TLV75533PDBVR", "TI", "LDO"),
-                (long.as_str(), "", "LDO"),
+        let head = Model::P0.head_dots().unwrap();
+        let stride = head.div_ceil(8) as usize;
+        for area in ["full", "left=18"] {
+            let mut t = crate::area::fitted_p0_template(area.parse().unwrap());
+            t.elements[0].detail_fields = vec!["系列".into(), "类别".into()];
+            t.elements[0].font_size = Some(44);
+            let field = &t.elements[0];
+            let region = field.w as usize;
+            let long = "LongIdentifier".repeat(10);
+            for (name, series, kind, detail) in [
+                ("A27", "", "", ""),
+                ("24 MHz", "ABC", "XTAL", "ABC·XTAL"),
+                ("LOT-3245", "S1", "", "S1"),
+                (long.as_str(), "", "B", "B"),
             ] {
                 let row = Row::from([
-                    ("型号".into(), model.into()),
-                    ("品牌".into(), brand.into()),
-                    ("类型".into(), kind.into()),
+                    ("名称".into(), name.into()),
+                    ("系列".into(), series.into()),
+                    ("类别".into(), kind.into()),
                 ]);
-                let svg = render_svg(t, &row, "0001").unwrap();
-                assert!(svg.contains(model));
-                if !kind.is_empty() {
-                    assert!(svg.contains(kind));
-                }
-                assert!(!svg.contains("·</title>"));
+                let art = Artwork::new(field, &row, "0001", 0).unwrap();
+                let heading = art.lines.iter().find(|line| line.heading);
+                assert_eq!(heading.map(|line| line.text.as_str()).unwrap_or(""), detail);
+                let svg = render_svg(&t, &row, "0001").unwrap();
+                assert!(svg.contains(name));
                 let pixels = Model::P0.rasterize(&svg, &t.media).unwrap();
-
-                let mut columns = pixels
-                    .chunks_exact(12)
-                    .enumerate()
-                    .filter(|(_, col)| col.iter().any(|b| *b != 0))
-                    .map(|(x, _)| x);
-                let left = columns.next().unwrap();
-                let right = columns.last().unwrap();
-                if model == long {
-                    let art = crate::core::Artwork::new(&t.elements[0], &row, "0001", 0).unwrap();
+                if name == long {
                     let body = art.lines.iter().find(|line| !line.heading).unwrap();
-                    assert_eq!(body.size, 16);
-                    assert!(art.bounds.w > t.elements[0].w);
+                    assert_eq!(body.size, MIN_FONT_SIZE);
+                    assert!(art.bounds.w > field.w);
                 } else {
-                    assert!(pixels[region * 12..].iter().all(|v| *v == 0));
+                    assert!(!crate::core::outside_media(
+                        &t.media,
+                        &art.bounds,
+                        Some(&art.image),
+                        0
+                    ));
+                    assert!(pixels[region * stride..].iter().all(|v| *v == 0));
+                    let mut columns = pixels
+                        .chunks_exact(stride)
+                        .enumerate()
+                        .filter(|(_, col)| col.iter().any(|b| *b != 0))
+                        .map(|(x, _)| x);
+                    let left = columns.next().unwrap();
+                    let right = columns.next_back().unwrap();
                     assert!(
                         left.abs_diff(region - 1 - right) <= 3,
-                        "{model}: {left}..{right}"
+                        "{name}: {left}..{right}"
                     );
                 }
                 assert_eq!(
                     Model::P0.preview_png(&svg, &t.media).unwrap(),
-                    crate::raster::preview_png(&pixels, &t.media, 96).unwrap()
+                    crate::raster::preview_png(&pixels, &t.media, head).unwrap()
                 );
-            }
-        }
-    }
-
-    #[test]
-    fn preset_samples_fit_their_stock() {
-        for preset in presets() {
-            let t = &preset.template;
-
-            let svg = crate::core::render_svg(t, &preset.values, "0001").unwrap();
-            crate::raster::stock_preview_png(&svg, &t.media).unwrap();
-            let shift = 0;
-            let mut previous_bottom = 0;
-            for (i, f) in t.elements.iter().enumerate() {
-                let (bounds, art) = crate::core::editor_art(f, &preset.values, "0001", i).unwrap();
-                assert!(
-                    !crate::core::outside_media(&t.media, &bounds, Some(&art), shift),
-                    "{}",
-                    t.name
-                );
-                assert!(bounds.y >= previous_bottom, "{}", t.name);
-                previous_bottom = bounds.y + i64::from(bounds.h);
             }
         }
     }

@@ -246,13 +246,15 @@ fn catalog() -> Result<Value> {
             }
         }
     }
-    let presets = storage::presets()
-        .iter()
-        .map(|s| json!({"template":s.template,"values":s.values}))
-        .collect::<Vec<_>>();
-    Ok(
-        json!({"address":address(),"media":media,"presets":presets,"templates":storage::templates()?,"defaultFontSize":core::DEFAULT_FONT_SIZE,"minFontSize":core::MIN_FONT_SIZE,"limit":core::MAX_BATCH,"maxFields":core::MAX_FIELDS}),
-    )
+    Ok(json!({
+        "address": address(),
+        "media": media,
+        "templates": storage::templates()?,
+        "defaultFontSize": core::DEFAULT_FONT_SIZE,
+        "minFontSize": core::MIN_FONT_SIZE,
+        "limit": core::MAX_BATCH,
+        "maxFields": core::MAX_FIELDS,
+    }))
 }
 fn dispatch(c: &mut Connection, method: &str, p: Value) -> Result<Value> {
     let id = p["id"].as_str().unwrap_or_default();
@@ -386,7 +388,7 @@ fn dispatch(c: &mut Connection, method: &str, p: Value) -> Result<Value> {
                 if t.name.trim().is_empty() {
                     return Err("请填写模板名称".into());
                 }
-                if storage::presets().iter().any(|s| s.template.id == t.id) || t.id.is_nil() {
+                if t.id.is_nil() {
                     t.id = Uuid::new_v4()
                 }
                 list.retain(|v| v.id != t.id);

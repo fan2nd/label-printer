@@ -171,11 +171,11 @@ function blank() {
   if (!canReplace()) return;
   t.value!.elements = [];
   chooseStock(stock.value);
-  useTemplate({ template: t.value, values: {} });
+  useTemplate(t.value!);
 }
-function openTemplate(v: Obj) {
+function openTemplate(template: Obj) {
   if (!canReplace()) return;
-  useTemplate(v);
+  useTemplate(template);
   openDialog.value?.close();
   pane.value = "画布";
 }
@@ -270,14 +270,7 @@ function setArea(value: Obj) {
 }
 const fields = computed<string[]>(() => art.value?.fields ?? []);
 const templates = computed<Obj[]>(() =>
-  [
-    ...(cat.value?.templates || []).map((template: Obj) => ({
-      template,
-      values: {},
-      custom: true,
-    })),
-    ...(cat.value?.presets || []),
-  ].filter((s) => s.template.media.id === t.value?.media.id),
+  cat.value?.templates.filter((item: Obj) => item.media.id === t.value?.media.id) ?? [],
 );
 const viewMargins = computed(() => rotate(margins.value, turns.value));
 function rotate([l, r, a, b]: number[], n: number) {
@@ -531,9 +524,9 @@ function stamp(withTime: boolean) {
       (withTime ? " " + two(d.getHours()) + ":" + two(d.getMinutes()) : ""),
   });
 }
-function useTemplate(v: Obj) {
-  t.value = clone(v.template);
-  rows.value = [clone(v.values)];
+function useTemplate(template: Obj) {
+  t.value = clone(template);
+  rows.value = [{}];
   page.value = 0;
   count.value = 1;
   seq.value = { start: 1, step: 1, pad: 4 };
@@ -641,7 +634,7 @@ async function imported() {
     value.id = uuid();
     for (const f of value.elements) f.id = uuid();
     chooseStock(stocks.value.find((s) => s.media.id === value.media.id));
-    useTemplate({ template: value, values: {} });
+    useTemplate(value);
     return;
   }
   mapping.value = { ...value, data, fixed: {}, sheet: value.sheets[0] };
@@ -1188,15 +1181,16 @@ function selectLayer(i: number, e: MouseEvent) {
         <h2>打开模板</h2>
         <small>{{ t?.media.name }}</small>
       </div>
-      <p v-if="!templates.length">该规格暂无模板，可导入模板文件。</p>
-      <div class="template-list">
+      <p v-if="!templates.length">
+        该规格暂无模板。在画布上设计后点「保存」，或导入模板文件。
+      </p>
+      <div v-else class="template-list">
         <button
-          v-for="entry in templates"
-          :key="entry.template.id"
-          @click="openTemplate(entry)"
+          v-for="item in templates"
+          :key="item.id"
+          @click="openTemplate(item)"
         >
-          {{ entry.template.name }}
-          <small>{{ entry.custom ? "我的" : "预设" }}</small>
+          {{ item.name }}
         </button>
       </div>
       <footer>
