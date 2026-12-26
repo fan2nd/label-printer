@@ -1,6 +1,7 @@
 pub mod db;
 mod discovery;
 mod page;
+mod publication;
 pub mod web;
 const MISSING_ARTWORK: &str = "请使用模板重新提交";
 pub mod manual;
@@ -78,27 +79,56 @@ pub fn media_list() -> Result<Vec<Media>> {
         .chain(crate::storage::media()?)
         .collect())
 }
-/// Claim the device queue in this process, or attach to its current owner.
-pub fn ensure() -> Result<()> {
-    start_background().map(|_| ())
+/// Only the process which acquired the queue lock owns a background server.
+pub(crate) struct Background {
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    stopped: std::sync::mpsc::Receiver<()>,
 }
 
-pub(crate) fn start_background() -> Result<bool> {
+impl Background {
+    pub fn finished(&self) -> bool {
+        !matches!(
+            self.stopped.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        )
+    }
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        // Give the owner time to withdraw its announcement before the process
+        // exits, without waiting indefinitely for a blocking device call.
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        let _ = self.stopped.recv_timeout(std::time::Duration::from_secs(2));
+    }
+}
+
+pub(crate) fn start_background() -> Result<Option<Background>> {
     let Some(owner) = claim()? else {
-        return Ok(false);
+        return Ok(None);
     };
     let (ready, started) = std::sync::mpsc::sync_channel(1);
+    let (stop, quit) = tokio::sync::oneshot::channel();
+    let (done, stopped) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("print-center".into())
         .spawn(move || {
-            if let Err(e) = serve(owner, Some(ready.clone())) {
+            if let Err(e) = serve(owner, Some(ready.clone()), async {
+                let _ = quit.await;
+            }) {
                 let _ = ready.send(Err(e.clone()));
                 eprintln!("打印中心：{e}");
             }
+            let _ = done.send(());
         })
         .map_err(err)?;
     started.recv().map_err(err)??;
-    Ok(true)
+    Ok(Some(Background {
+        stop: Some(stop),
+        stopped,
+    }))
 }
 
 fn claim() -> Result<Option<std::fs::File>> {
@@ -159,14 +189,29 @@ fn attach() -> Result<()> {
 
 pub fn run() -> Result<()> {
     match claim()? {
-        Some(owner) => serve(owner, None),
+        Some(owner) => serve(owner, None, std::future::pending()),
         None => Ok(()),
     }
+}
+
+async fn termination() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).map_err(err)?;
+        tokio::select! {
+            _ = term.recv() => Ok(()),
+            result = tokio::signal::ctrl_c() => result.map_err(err),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await.map_err(err)
 }
 
 fn serve(
     _owner: std::fs::File,
     ready: Option<std::sync::mpsc::SyncSender<Result<()>>>,
+    quit: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
     db::recover(&db::open()?)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -206,11 +251,15 @@ fn serve(
             scans.usb.clone(),
             true,
         ));
-        web::start()?;
+        let _publication = web::start()?;
         if let Some(ready) = ready {
             ready.send(Ok(())).map_err(err)?;
         }
-        worker::schedule(devices, scans).await
+        tokio::select! {
+            result = worker::schedule(devices, scans) => result,
+            result = termination() => result,
+            _ = quit => Ok(()),
+        }
     })
 }
 #[derive(clap::Args)]
@@ -255,7 +304,7 @@ impl Args {
             start_background()?
         } else {
             db::init(&db::open()?)?;
-            false
+            None
         };
         let mut c = db::open()?;
         match self.action {
@@ -315,16 +364,16 @@ impl Args {
             } => set_stock(&c, &id.to_string(), media, &material)?,
             Action::Resume { id, action } => {
                 db::resume(&mut c, &id.to_string(), &action)?;
-                if hosted {
-                    wait_job(id)?;
+                if let Some(host) = &hosted {
+                    wait_job(id, Some(host), false)?;
                 }
             }
             Action::Submit { file } => {
                 let r: Request =
                     serde_json::from_slice(&std::fs::read(file).map_err(err)?).map_err(err)?;
                 println!("{} {}", r.job_id, db::submit(&mut c, &r)?);
-                if hosted {
-                    wait_job(r.job_id)?;
+                if let Some(host) = &hosted {
+                    wait_job(r.job_id, Some(host), false)?;
                 }
             }
             Action::Preview { file, output } => {
@@ -344,9 +393,20 @@ impl Args {
         Ok(())
     }
 }
-fn wait_job(id: Uuid) -> Result<()> {
+pub(crate) fn wait_job(id: Uuid, host: Option<&Background>, report: bool) -> Result<()> {
+    let mut previous = String::new();
     loop {
-        let (phase, _, _, reason) = manual::progress(&id.to_string())?;
+        if host.is_some_and(Background::finished) {
+            return Err("打印中心已停止".into());
+        }
+        let (phase, done, total, reason) = manual::progress(&id.to_string())?;
+        if report {
+            let status = format!("{phase} {done}/{total} {reason}");
+            if status != previous {
+                println!("{status}");
+                previous = status;
+            }
+        }
         match phase.as_str() {
             "finished" => return Ok(()),
             "held" | "uncertain" => return Err(reason),

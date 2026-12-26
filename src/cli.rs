@@ -185,32 +185,21 @@ pub fn run() -> Result<(), String> {
         } => {
             let (svg, media, area) = content.render(model)?;
             let page = model.rasterize_in_area(&svg, &media, area)?;
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| e.to_string())?
-                .block_on(async {
-                    use crate::service::{self, db, manual};
-                    service::ensure()?;
-                    let id=uuid::Uuid::new_v4();
-                    let request:service::Request=serde_json::from_value(serde_json::json!({
-                        "job_id":id,"model":model,"transport":if matches!(transport,Transport::Usb){"usb"}else{"ble"},
-                        "media":media.id,"area":area,"raster":page
-                    })).map_err(|e| e.to_string())?;
-                    db::submit(&mut db::open()?,&request)?;
-                    println!("已入队 {id}");
-                    let mut previous=String::new();
-                    loop {
-                        let (phase,done,total,reason)=manual::progress(&id.to_string())?;
-                        let status=format!("{phase} {done}/{total} {reason}");
-                        if status!=previous {println!("{status}");previous=status;}
-                        match phase.as_str() {
-                            "finished"=>break Ok::<(),String>(()),
-                            "uncertain"|"held"=>break Err(reason),
-                            _=>tokio::time::sleep(std::time::Duration::from_millis(180)).await,
-                        }
-                    }
-                })?;
+            use crate::service::{self, db};
+            let host = service::start_background()?;
+            let id = uuid::Uuid::new_v4();
+            let request: service::Request = serde_json::from_value(serde_json::json!({
+                "job_id": id,
+                "model": model,
+                "transport": if matches!(transport, Transport::Usb) { "usb" } else { "ble" },
+                "media": media.id,
+                "area": area,
+                "raster": page,
+            }))
+            .map_err(|e| e.to_string())?;
+            db::submit(&mut db::open()?, &request)?;
+            println!("已入队 {id}");
+            service::wait_job(id, host.as_ref(), true)?;
         }
     }
     Ok(())

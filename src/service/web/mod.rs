@@ -72,7 +72,7 @@ pub fn address() -> String {
     };
     url(&format!("{host}{suffix}"))
 }
-pub fn start() -> Result<()> {
+pub(super) fn start() -> Result<Option<super::publication::Publication>> {
     let requested = configured_port()?;
     let (port, servers) = bind_available(requested)
         .map_err(|e| format!("无法监听打印端口，请检查 data/config.json。{e}"))?;
@@ -81,6 +81,9 @@ pub fn start() -> Result<()> {
     }
     let port = port.get();
     LISTEN_PORT.set(port).map_err(|_| "打印服务已启动")?;
+    let ipv6 = servers
+        .iter()
+        .any(|server| server.local_addr().is_ok_and(|addr| addr.is_ipv6()));
     for server in servers {
         tokio::spawn(async move {
             if let Err(e) = axum::serve(server, router()).await {
@@ -88,7 +91,7 @@ pub fn start() -> Result<()> {
             }
         });
     }
-    Ok(())
+    Ok(super::publication::Publication::publish(port, ipv6))
 }
 fn router() -> Router {
     Router::new()

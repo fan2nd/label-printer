@@ -1,6 +1,7 @@
 use crate::service::{self, db, web};
 use std::time::{Duration, Instant};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
+use tao::platform::run_return::EventLoopExtRunReturn;
 use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
     Icon, TrayIconBuilder,
@@ -22,9 +23,9 @@ fn printer() -> Icon {
 }
 
 pub fn run() -> Result<(), String> {
-    if !service::start_background()? {
+    let Some(host) = service::start_background()? else {
         return Ok(());
-    }
+    };
     let mut event_loop = EventLoopBuilder::new().build();
     #[cfg(target_os = "macos")]
     {
@@ -47,7 +48,7 @@ pub fn run() -> Result<(), String> {
         &MenuItem::with_id("quit", "退出 LabelPrinter", true, None),
     ])
     .map_err(|e| e.to_string())?;
-    let tray = TrayIconBuilder::new()
+    let _tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_icon(printer())
         .with_icon_as_template(true)
@@ -56,8 +57,11 @@ pub fn run() -> Result<(), String> {
         .build()
         .map_err(|e| e.to_string())?;
     let mut next = Instant::now();
-    event_loop.run(move |_, _, flow| {
-        let _keep = &tray;
+    event_loop.run_return(|_, _, flow| {
+        if host.finished() {
+            *flow = ControlFlow::Exit;
+            return;
+        }
         *flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(200));
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             match event.id.as_ref() {
@@ -111,7 +115,8 @@ pub fn run() -> Result<(), String> {
                 status.set_text(label)
             }
         }
-    })
+    });
+    Ok(())
 }
 fn copy_address(address: &str) -> Result<(), String> {
     use std::io::Write;

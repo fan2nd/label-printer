@@ -20,13 +20,14 @@ info_plist_exts = ["assets/bluetooth.plist.fragment"]
 [features]
 default = ["desktop"]
 desktop = [
-    "ble", "dep:socket2", "dep:axum", "dep:sha2", "dep:hostname", "dep:rusqlite",
+    "ble", "dep:mdns-sd", "tokio/signal", "dep:socket2", "dep:axum", "dep:sha2", "dep:hostname", "dep:rusqlite",
     "dep:clap", "dep:rfd", "dep:tao", "dep:tray-icon", "dep:webbrowser",
     "dep:objc2-app-kit", "dep:objc2-foundation",
 ]
 ble = ["dep:hidapi", "dep:btleplug", "dep:futures", "dep:tokio", "dep:dbus"]
 
 [dependencies]
+mdns-sd = { version = "0.15.2", default-features = false, optional = true }
 tao = { version = "0.34", optional = true }
 tray-icon = { version = "0.21", optional = true }
 webbrowser = { version = "1", optional = true }

@@ -10,6 +10,19 @@
 
 macOS 菜单栏顶部显示在线设备数、待处理任务数和实际访问地址。「端口设置…」显示当前端口和下次启动端口。保存后重启应用生效。也可以手动设置 `{"port": 23456}`，有效范围为 1～65535。网页、WebSocket 和 MCP 共用端口。MCP 客户端使用菜单地址加 `mcp`，例如 `http://macmini.local:23456/mcp`。端口变化后需同步更新客户端。
 
+## 局域网发现
+
+打印中心启动后自动通过 Bonjour（mDNS / DNS-SD）发布 `LabelPrinter`。同一局域网的客户端可浏览 `_labelprinter._tcp.local.`，解析 SRV 记录获取主机和实际监听端口，读取 TXT 中的 `path=/` 和 `mcp=/mcp`。服务记录不包含打印机、任务或模板信息。
+
+在 macOS 上用第一条命令浏览，看到服务后按 Ctrl+C，按显示的实例名执行第二条命令。
+
+```sh
+dns-sd -B _labelprinter._tcp local.
+dns-sd -L LabelPrinter _labelprinter._tcp local.
+```
+
+发现用的主机名 `labelprinter-<UUID>.local.` 每次启动都会改变。自动发现客户端应重新解析，固定配置可继续用菜单栏复制的地址。首次运行请允许 LabelPrinter 访问本地网络。若网络不转发组播或服务发布失败，仍可通过已知地址直接访问。
+
 ## macOS 打包与部署
 
 开发机准备 Rust、Node.js 22.12 以上和 pnpm 11，先在 web 目录执行 `pnpm install --frozen-lockfile`。首次安装打包工具，运行 `cargo install cargo-bundle --version 0.12.0 --locked`。在项目根目录生成应用包并做本机临时签名：
