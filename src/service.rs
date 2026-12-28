@@ -251,7 +251,7 @@ fn serve(
             scans.usb.clone(),
             true,
         ));
-        let _publication = web::start()?;
+        web::start()?;
         if let Some(ready) = ready {
             ready.send(Ok(())).map_err(err)?;
         }

@@ -8,7 +8,7 @@
 
 - [存储](../src/storage.rs)只读取应用同级的 `data/templates.json`。文件不存在时返回空库。用户曾基于预设另存的模板按用户数据处理，无需迁移，不按名称或 UUID 清理。纸型仍由 `assets/labels.yaml` 提供。
 - [管理页](../web/src/App.vue)按当前规格 UUID 筛选已保存的模板。列表为空时提示自行设计、保存或导入。打开后从空数据行开始，模板内的固定内容和变量表达式保留。首次保存与另存为均需命名，重名自动编号，更新按 UUID 识别。JSON v2 导出、导入验证及旧文件读取沿用原规则。
-- [CLI](../src/cli.rs) 的 `templates` 与 `--saved` 只从用户库列举和查找，未找到时明确报错。独立文件仍能通过 `--template` 使用。[网页和 MCP 目录](../src/service/web/mod.rs) 仅在 `templates` 返回用户模板，删除 `presets` 字段。预览与提交继续接收完整模板对象，无需预先入库。
+- [CLI](../src/cli.rs) 的 `templates` 与 `--saved` 只从用户库列举和查找，未找到时明确报错。独立文件仍能通过 `--template` 使用。[网页和 MCP 目录](../src/service/web/mod.rs) 仅在 `templates` 返回用户模板。为兼容 [Vault 发现](MCP-PRINT-001.md#无端口访问与-vault-发现)，`presets` 保留为空数组。预览与提交继续接收完整模板对象，无需预先入库。
 - 打印范围和自动字号由用户的文字框与标签规格决定。已有的组合文字仍支持标题、明细和按行适配。设备连接、发送方式、回执和边界标定均沿用原流程。
 
 ### 验证记录

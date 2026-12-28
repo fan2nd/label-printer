@@ -72,7 +72,7 @@ pub fn address() -> String {
     };
     url(&format!("{host}{suffix}"))
 }
-pub(super) fn start() -> Result<Option<super::publication::Publication>> {
+pub(super) fn start() -> Result<()> {
     let requested = configured_port()?;
     let (port, servers) = bind_available(requested)
         .map_err(|e| format!("无法监听打印端口，请检查 data/config.json。{e}"))?;
@@ -91,7 +91,8 @@ pub(super) fn start() -> Result<Option<super::publication::Publication>> {
             }
         });
     }
-    Ok(super::publication::Publication::publish(port, ipv6))
+    tokio::task::spawn_local(super::publication::publish(port, ipv6));
+    Ok(())
 }
 fn router() -> Router {
     Router::new()
@@ -250,6 +251,8 @@ fn catalog() -> Result<Value> {
         "address": address(),
         "media": media,
         "templates": storage::templates()?,
+        // Vault validates this array before it accepts a discovered print center.
+        "presets": [],
         "defaultFontSize": core::DEFAULT_FONT_SIZE,
         "minFontSize": core::MIN_FONT_SIZE,
         "limit": core::MAX_BATCH,

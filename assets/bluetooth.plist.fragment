@@ -1,5 +1,8 @@
     <key>NSBluetoothAlwaysUsageDescription</key><string>连接标签打印机并发送标签。</string>
     <key>NSBluetoothPeripheralUsageDescription</key><string>连接标签打印机并发送标签。</string>
     <key>NSLocalNetworkUsageDescription</key><string>在局域网发布打印中心地址，供其他设备发现并访问网页和 MCP。</string>
-    <key>NSBonjourServices</key><array><string>_labelprinter._tcp</string></array>
+    <key>NSBonjourServices</key><array>
+        <string>_labelprinter._tcp</string>
+        <string>_http._tcp</string>
+    </array>
     <key>LSUIElement</key><true/>

@@ -8,20 +8,27 @@
 
 首次启动没有指定端口时，程序在 10000～65535 中随机选择可用端口，绑定成功后写入应用同级的 `data/config.json`。以后优先使用该端口。遇到占用时临时另选可用高端口，原配置保持不变。文件内容无效时启动报错。
 
-macOS 菜单栏顶部显示在线设备数、待处理任务数和实际访问地址。「端口设置…」显示当前端口和下次启动端口。保存后重启应用生效。也可以手动设置 `{"port": 23456}`，有效范围为 1～65535。网页、WebSocket 和 MCP 共用端口。MCP 客户端使用菜单地址加 `mcp`，例如 `http://macmini.local:23456/mcp`。端口变化后需同步更新客户端。
+macOS 菜单栏顶部显示在线设备数、待处理任务数和实际访问地址。「端口设置…」显示当前端口和下次启动端口。保存后重启应用生效。也可以手动设置 `{"port": 23456}`，有效范围为 1～65535。网页、WebSocket 和 MCP 共用端口。MCP 客户端使用菜单地址加 `mcp`，例如 `http://macmini.local:23456/mcp`。使用直连地址的客户端在端口变化后需要更新地址。
 
 ## 局域网发现
 
-打印中心启动后自动通过 Bonjour（mDNS / DNS-SD）发布 `LabelPrinter`。同一局域网的客户端可浏览 `_labelprinter._tcp.local.`，解析 SRV 记录获取主机和实际监听端口，读取 TXT 中的 `path=/` 和 `mcp=/mcp`。服务记录不包含打印机、任务或模板信息。
+当 MdnsFind 和 LabelPrinter 在同一台电脑运行，且 MdnsFind 显示「HTTP 代理已绑定」时，同一局域网的设备可直接打开 [LabelPrinter 管理页](http://labelprinter.local/)，MCP 客户端可使用 [http://labelprinter.local/mcp](http://labelprinter.local/mcp)。网页、实时状态和 MCP 都通过 MdnsFind 的 80 端口访问。打印中心继续监听自己的端口，端口变化后由 MdnsFind 按公告更新转发目标。
 
-在 macOS 上用第一条命令浏览，看到服务后按 Ctrl+C，按显示的实例名执行第二条命令。
+Bonjour 会显示两条名为 `LabelPrinter` 的记录，两者指向同一个打印中心，均发布实际端口、`path=/` 和 `mcp=/mcp`。
+
+| 服务类型 | 主机名 | 用途 |
+| --- | --- | --- |
+| `_http._tcp.local.` | `labelprinter.local.` | 额外发布 `scheme=http`，由 MdnsFind 转发无端口请求。 |
+| `_labelprinter._tcp.local.` | `labelprinter-<UUID>.local.` | Vault 自动发现。每次启动生成新的 UUID，客户端应重新解析。 |
+
+首次运行请允许本地网络访问。无端口访问需要客户端能解析局域网 mDNS、MdnsFind 能监听 80，且打印中心的端口避开 80 和 443。若有重名，请以 MdnsFind 显示的实际域名为准。若组播受限或代理不可用，可以继续使用菜单里的直连地址或主机 IP 加实际端口。
+
+在 macOS 上可分别执行以下命令核对两个服务的主机、端口和 TXT。按 Ctrl+C 结束每次查询。
 
 ```sh
-dns-sd -B _labelprinter._tcp local.
+dns-sd -L LabelPrinter _http._tcp local.
 dns-sd -L LabelPrinter _labelprinter._tcp local.
 ```
-
-发现用的主机名 `labelprinter-<UUID>.local.` 每次启动都会改变。自动发现客户端应重新解析，固定配置可继续用菜单栏复制的地址。首次运行请允许 LabelPrinter 访问本地网络。若网络不转发组播或服务发布失败，仍可通过已知地址直接访问。
 
 ## macOS 打包与部署
 
@@ -62,7 +69,7 @@ LabelPrinter print p2 ble --template label.json
 
 首次使用时模板库为空。「新建」沿用当前纸张规格并打开空白画布。自行排版后点「保存」并命名。「打开」只列出当前规格的用户模板，也可以导入 JSON 模板。修改已保存的模板后再次保存会更新原件，用「另存为」可以保留独立副本。
 
-网页、CLI 和 MCP 的 `catalog` 共用打印中心的 `data/templates.json`。以前保存或导出的模板仍可使用。仅存在于旧版内置列表的模板已移除。
+网页、CLI 和 MCP 的 `catalog` 共用打印中心的 `data/templates.json`。以前保存或导出的模板仍可使用。仅存在于旧版内置列表的模板已移除。为兼容 Vault，目录中的 `presets` 始终返回空数组，用户模板列在 `templates` 中。
 
 在打印中心所在电脑上，`LabelPrinter templates` 列出用户模板，`--saved` 按名称载入。文件模板和本机模板都可重复使用 `--set 字段=值` 填写变量，用 `--seq` 设置本张序号。例如，先在 P2 的画布上添加文字 `{名称} {seq}` 并保存为「物料标签」，再运行以下命令。
 
