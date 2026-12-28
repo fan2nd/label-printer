@@ -1,4 +1,4 @@
-//! Publish both names for the lifetime of the print center's local task set.
+//! Publish the LabelPrinter DNS-SD service for the lifetime of the print center's local task set.
 use mdns_sd::{DaemonEvent, ServiceDaemon, ServiceInfo};
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -22,27 +22,16 @@ fn addresses(ips: impl Iterator<Item = IpAddr>, ipv6: bool) -> Vec<IpAddr> {
     result
 }
 
-fn records(port: u16, instance: &str, ips: &[IpAddr]) -> mdns_sd::Result<[ServiceInfo; 2]> {
-    // Only the stable HTTP name should ask MdnsFind for a port 80 route.
-    let mut txt = vec![("path", "/"), ("mcp", "/mcp")];
-    let vault = ServiceInfo::new(
+fn record(port: u16, ips: &[IpAddr]) -> mdns_sd::Result<ServiceInfo> {
+    let txt = [("scheme", "http"), ("path", "/"), ("mcp", "/mcp")];
+    ServiceInfo::new(
         "_labelprinter._tcp.local.",
-        "LabelPrinter",
-        instance,
-        ips,
-        port,
-        txt.as_slice(),
-    )?;
-    txt.push(("scheme", "http"));
-    let web = ServiceInfo::new(
-        "_http._tcp.local.",
         "LabelPrinter",
         "labelprinter.local.",
         ips,
         port,
-        txt.as_slice(),
-    )?;
-    Ok([vault, web])
+        &txt[..],
+    )
 }
 
 pub(super) async fn publish(port: u16, ipv6: bool) {
@@ -53,13 +42,13 @@ pub(super) async fn publish(port: u16, ipv6: bool) {
 
 struct Publication {
     daemon: ServiceDaemon,
-    names: Vec<String>,
+    fullname: Option<String>,
 }
 
 async fn run(port: u16, ipv6: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut service = Publication {
         daemon: ServiceDaemon::new()?,
-        names: Vec::new(),
+        fullname: None,
     };
     // Select entire loopback interfaces by address. Matching only loopback
     // IPs would leave macOS lo0 joined via its link-local fe80::1.
@@ -68,8 +57,6 @@ async fn run(port: u16, ipv6: bool) -> Result<(), Box<dyn std::error::Error>> {
         IpAddr::V6(Ipv6Addr::LOCALHOST),
     ])?;
     let events = service.daemon.monitor()?;
-    // Vault uses this identity to invalidate old previews only on a restart.
-    let instance = format!("labelprinter-{}.local.", uuid::Uuid::new_v4().simple());
     let mut previous = Vec::new();
     loop {
         let interfaces = if_addrs::get_if_addrs()?;
@@ -78,18 +65,7 @@ async fn run(port: u16, ipv6: bool) -> Result<(), Box<dyn std::error::Error>> {
             ipv6,
         );
         if ips != previous {
-            if ips.is_empty() {
-                service.withdraw();
-            } else {
-                // Re-register in place so a delayed goodbye cannot erase the update.
-                for info in records(port, &instance, &ips)? {
-                    let name = info.get_fullname().to_owned();
-                    service.daemon.register(info)?;
-                    if !service.names.contains(&name) {
-                        service.names.push(name);
-                    }
-                }
-            }
+            service.update(port, &ips)?;
             previous = ips;
         }
         loop {
@@ -103,8 +79,21 @@ async fn run(port: u16, ipv6: bool) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 impl Publication {
+    fn update(&mut self, port: u16, ips: &[IpAddr]) -> mdns_sd::Result<()> {
+        if ips.is_empty() {
+            self.withdraw();
+            return Ok(());
+        }
+        // Re-register in place so a delayed goodbye cannot erase the update.
+        let info = record(port, ips)?;
+        let fullname = info.get_fullname().to_owned();
+        self.daemon.register(info)?;
+        self.fullname = Some(fullname);
+        Ok(())
+    }
+
     fn withdraw(&mut self) {
-        for name in self.names.drain(..) {
+        if let Some(name) = self.fullname.take() {
             if let Err(error) = self.daemon.unregister(&name) {
                 eprintln!("LabelPrinter 撤销 {name} 失败：{error}");
             }
@@ -142,37 +131,29 @@ mod tests {
         let lan = addresses(ips.into_iter(), true);
         assert_eq!(lan, [ips[5], ips[6]]);
         assert_eq!(addresses(ips.into_iter(), false), [ips[5]]);
-        for info in records(31987, "labelprinter-uuid.local.", &lan).unwrap() {
-            assert!(!info.is_addr_auto());
-            assert_eq!(info.get_addresses().len(), 2);
-            assert!(lan.iter().all(|ip| info.get_addresses().contains(ip)));
-        }
+        let info = record(31987, &lan).unwrap();
+        assert!(!info.is_addr_auto());
+        assert_eq!(info.get_addresses().len(), 2);
+        assert!(lan.iter().all(|ip| info.get_addresses().contains(ip)));
     }
 
     #[test]
-    fn stable_web_and_vault_instance_share_the_bound_port() {
-        let instance = format!("labelprinter-{}.local.", uuid::Uuid::new_v4().simple());
-        let [vault, web] = records(31987, &instance, &["192.168.1.5".parse().unwrap()]).unwrap();
-        let [updated, next_web] = records(42315, &instance, &["fd12::1".parse().unwrap()]).unwrap();
-        assert_eq!(web.get_fullname(), "LabelPrinter._http._tcp.local.");
-        assert_eq!(web.get_hostname(), "labelprinter.local.");
-        assert_eq!(next_web.get_hostname(), web.get_hostname());
-        assert_eq!(web.get_property_val_str("scheme"), Some("http"));
-        assert_eq!(web.get_properties().iter().count(), 3);
-        assert_eq!(
-            vault.get_fullname(),
-            "LabelPrinter._labelprinter._tcp.local."
-        );
-        assert_eq!(vault.get_hostname(), instance);
-        assert_eq!(updated.get_hostname(), instance);
-        assert_eq!(vault.get_properties().iter().count(), 2);
-        for (port, pair) in [(31987, [vault, web]), (42315, [updated, next_web])] {
-            for info in pair {
-                assert_eq!(info.get_port(), port);
-                assert_eq!(info.get_property_val_str("path"), Some("/"));
-                assert_eq!(info.get_property_val_str("mcp"), Some("/mcp"));
-                assert!(info.requires_probe());
-            }
+    fn single_service_keeps_its_host_and_advertises_the_bound_port() {
+        for (port, ip) in [(31987, "192.168.1.5"), (42315, "fd12::1")] {
+            let ip = ip.parse().unwrap();
+            let info = record(port, &[ip]).unwrap();
+            assert_eq!(
+                info.get_fullname(),
+                "LabelPrinter._labelprinter._tcp.local."
+            );
+            assert_eq!(info.get_hostname(), "labelprinter.local.");
+            assert_eq!(info.get_port(), port);
+            assert_eq!(info.get_addresses(), &std::collections::HashSet::from([ip]));
+            assert_eq!(info.get_properties().iter().count(), 3);
+            assert_eq!(info.get_property_val_str("scheme"), Some("http"));
+            assert_eq!(info.get_property_val_str("path"), Some("/"));
+            assert_eq!(info.get_property_val_str("mcp"), Some("/mcp"));
+            assert!(info.requires_probe());
         }
     }
 }

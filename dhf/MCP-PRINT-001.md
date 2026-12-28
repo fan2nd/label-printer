@@ -211,6 +211,28 @@ MCP-PRINT-001、PROC-START-001 已确认按配置启动。未指定端口时在 
 
 ## 局域网服务发布
 
+### 固定域名与单条服务公告
+
+2026-12-28 更新 MCP-PRINT-001。打印中心只发布一个名为 `LabelPrinter` 的 `_labelprinter._tcp.local.` 服务。SRV 目标固定为 `labelprinter.local.`，TXT 仅含 `scheme=http`、`path=/`、`mcp=/mcp`。公告不含 UUID。下方早期版本的 UUID 主机名、双服务和部署验证记录仅作历史参考。
+
+- [HTTP 服务](../src/service/web/mod.rs)沿用原监听地址和端口选择规则。绑定后将实际端口及 IPv6 监听状态传给[发布器](../src/service/publication.rs)。可用地址变化时原位更新服务，地址全部消失或进程正常退出时撤销。保留地址过滤、冲突探测和 mdns-sd 0.23.1 的 NSEC 行为。[macOS 服务声明](../assets/bluetooth.plist.fragment)只保留打印中心服务类型。
+- MdnsFind 可从该 TCP 服务的 `scheme=http` 识别代理目标。同机 Vault 需改为验证固定主机名、实际端口和本机地址，继续通过回环地址访问打印中心。去掉对主机名中 UUID 的依赖后，同一主机同一端口重启不再能通过公告区分。Vault 的本地绑定令牌与任务 ID 独立于公告。
+
+隔离验证
+
+- Rust 回归通过 110 项。默认跳过的网页夹具另用模拟数据单独验证，网页、MCP 目录、同源检查、WebSocket 状态和心跳均通过。无默认特性编译、发布构建和 macOS 应用签名检查通过，Info.plist 仅声明打印中心服务。
+- 在回环接口的独立端口上分别用 IPv4、IPv6 和双栈测试。主动浏览和被动公告均只发现打印中心服务，SRV 目标和实际监听端口一致，TXT 只有约定的三个字段。单栈下缺失地址类型收到 NSEC。地址清空后撤销公告，地址恢复后重新发布，退出时收到 TTL 为零的 PTR。
+
+2026-12-29 Mac mini 部署验证
+
+- 备份后原位更新应用，签名和二进制摘要核对通过。保留原配置、用户模板和 58 条已完成任务，IPv4 和 IPv6 均监听 13863。未提交打印任务。
+- MdnsFind 的事件流先从两条记录变为零条，随后只出现一条 `_labelprinter._tcp`，目标为 `labelprinter.local:13863`，HTTP 代理已绑定。浏览器复查页面只显示一行 LabelPrinter，点击「打开」可进入 [管理页](http://labelprinter.local/)。
+- 在局域网连续请求 10 次无端口首页，均返回 HTTP 200。域名解析耗时中位数 4.83 ms，最大 5.34 ms，首页请求总耗时中位数 31.97 ms。未清理 DNS 缓存。另强制 IPv4、IPv6 各访问 3 次，内容均与直连一致。
+- 编辑器和打印中心切换正常，WebSocket 收到状态和心跳。代理与直连的静态资源和目录一致，MCP 与网页预览的图像数据相同，跨源请求按预期返回 403。
+- 当前 Vault 的目录接口返回 HTTP 400，提示「未发现同机的 LabelPrinter」。该版本依赖带 UUID 的主机名，需按上文适配发现逻辑。这次仅更新 LabelPrinter。
+
+### 历史发布方案与验证
+
 2026-12-26 已确认 MCP-PRINT-001 的需求与架构。首版只由打印中心发布服务，沿用 Vault 的命名与发现约定。客户端浏览、选择和保存地址由各自的调用方负责。现有网页、菜单、权限模型、配置与数据格式保持不变。
 
 - [HTTP 监听](../src/service/web/mod.rs)绑定成功后才[发布服务](../src/service/publication.rs)。服务类型为 `_labelprinter._tcp.local.`，实例名为 `LabelPrinter`。每次启动用独立的 `labelprinter-<UUID>.local.` 作为 SRV 目标，避免占用系统主机名，兼容 Vault 的实例识别。端口取自实际监听结果，TXT 只含 `path=/`、`mcp=/mcp`。
@@ -226,6 +248,8 @@ MCP-PRINT-001、PROC-START-001 已确认按配置启动。未指定端口时在 
 - Mac mini 启动时系统请求本地网络权限，待授权后核对由该机发布的服务。当前直连可用，P0、P2 更新前后均离线，蓝牙扫描超时。未发起打印，未手动验证 Finder、快捷方式或菜单点击。
 
 ## 无端口访问与 Vault 发现
+
+> 以下为原双服务版本的设计与验证。当前版本见[固定域名与单条服务公告](#固定域名与单条服务公告)。
 
 2026-12-28 确认 MCP-PRINT-001 双记录方案。按 Mac mini 的 [MdnsFind 规则](http://macmini.local/help)，管理页、实时状态和 MCP 使用同一域名，Vault 继续识别打印中心实例。菜单栏与目录保留直连地址，应用原有监听端口、用户配置及权限不变。
 

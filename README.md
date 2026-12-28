@@ -14,19 +14,23 @@ macOS 菜单栏顶部显示在线设备数、待处理任务数和实际访问�
 
 当 MdnsFind 和 LabelPrinter 在同一台电脑运行，且 MdnsFind 显示「HTTP 代理已绑定」时，同一局域网的设备可直接打开 [LabelPrinter 管理页](http://labelprinter.local/)，MCP 客户端可使用 [http://labelprinter.local/mcp](http://labelprinter.local/mcp)。网页、实时状态和 MCP 都通过 MdnsFind 的 80 端口访问。打印中心继续监听自己的端口，端口变化后由 MdnsFind 按公告更新转发目标。
 
-Bonjour 会显示两条名为 `LabelPrinter` 的记录，两者指向同一个打印中心，均发布实际端口、`path=/` 和 `mcp=/mcp`。
+LabelPrinter 只发布一个 Bonjour 服务。MdnsFind 和支持固定主机名的客户端可共用这条公告。
 
-| 服务类型 | 主机名 | 用途 |
-| --- | --- | --- |
-| `_http._tcp.local.` | `labelprinter.local.` | 额外发布 `scheme=http`，由 MdnsFind 转发无端口请求。 |
-| `_labelprinter._tcp.local.` | `labelprinter-<UUID>.local.` | Vault 自动发现。每次启动生成新的 UUID，客户端应重新解析。 |
+| 字段 | 值 |
+| --- | --- |
+| 服务类型 | `_labelprinter._tcp.local.` |
+| 实例名 | `LabelPrinter` |
+| SRV 主机名 | `labelprinter.local.` |
+| SRV 端口 | 打印中心实际绑定的端口，包括配置端口被占用时临时选用的端口 |
+| TXT | `scheme=http`、`path=/`、`mcp=/mcp` |
+
+公告中没有 UUID。主机名和端口相同的两次启动无法通过公告区分。仍从主机名解析 UUID 的 Vault 版本需要更新发现逻辑，或手动填写菜单栏提供的直连地址。
 
 首次运行请允许本地网络访问。无端口访问需要客户端能解析局域网 mDNS、MdnsFind 能监听 80，且打印中心的端口避开 80 和 443。若有重名，请以 MdnsFind 显示的实际域名为准。若组播受限或代理不可用，可以继续使用菜单里的直连地址或主机 IP 加实际端口。
 
-在 macOS 上可分别执行以下命令核对两个服务的主机、端口和 TXT。按 Ctrl+C 结束每次查询。
+在 macOS 上可用以下命令核对主机名、端口和 TXT，按 Ctrl+C 结束查询。
 
 ```sh
-dns-sd -L LabelPrinter _http._tcp local.
 dns-sd -L LabelPrinter _labelprinter._tcp local.
 ```
 
