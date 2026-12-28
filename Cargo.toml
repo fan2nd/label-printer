@@ -27,8 +27,8 @@ desktop = [
 ble = ["dep:hidapi", "dep:btleplug", "dep:futures", "dep:tokio", "dep:dbus"]
 
 [dependencies]
-mdns-sd = { version = "0.15.2", default-features = false, features = ["async"], optional = true }
-if-addrs = { version = "0.14", optional = true }
+mdns-sd = { version = "0.23.1", default-features = false, features = ["async"], optional = true }
+if-addrs = { version = "0.15", optional = true }
 tao = { version = "0.34", optional = true }
 tray-icon = { version = "0.21", optional = true }
 webbrowser = { version = "1", optional = true }

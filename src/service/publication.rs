@@ -1,6 +1,9 @@
 //! Publish both names for the lifetime of the print center's local task set.
 use mdns_sd::{DaemonEvent, ServiceDaemon, ServiceInfo};
-use std::{net::IpAddr, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    time::Duration,
+};
 
 fn addresses(ips: impl Iterator<Item = IpAddr>, ipv6: bool) -> Vec<IpAddr> {
     // Link-local addresses are scoped to a single interface. The responder
@@ -58,6 +61,12 @@ async fn run(port: u16, ipv6: bool) -> Result<(), Box<dyn std::error::Error>> {
         daemon: ServiceDaemon::new()?,
         names: Vec::new(),
     };
+    // Select entire loopback interfaces by address. Matching only loopback
+    // IPs would leave macOS lo0 joined via its link-local fe80::1.
+    service.daemon.disable_interface(vec![
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+    ])?;
     let events = service.daemon.monitor()?;
     // Vault uses this identity to invalidate old previews only on a restart.
     let instance = format!("labelprinter-{}.local.", uuid::Uuid::new_v4().simple());
