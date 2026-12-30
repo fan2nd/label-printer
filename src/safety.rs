@@ -1,4 +1,4 @@
-//! Advisory guides in physical paper coordinates. No print path consumes these settings.
+//! Advisory guides in physical paper coordinates. Never mask dots or change a print job.
 use crate::{
     core::{Field, Media},
     stock::Model,
@@ -44,34 +44,53 @@ pub struct Ink {
     bottom: i64,
 }
 impl Ink {
+    pub fn empty() -> Self {
+        Self {
+            left: i64::MAX,
+            right: 0,
+            top: i64::MAX,
+            bottom: 0,
+        }
+    }
+
+    pub fn include(&mut self, x: u32, y: u32) {
+        let (x, y) = (i64::from(x), i64::from(y));
+        self.left = self.left.min(x);
+        self.right = self.right.max(x + 1);
+        self.top = self.top.min(y);
+        self.bottom = self.bottom.max(y + 1);
+    }
+
     pub fn measure(field: &Field, mask: &[bool]) -> Option<Self> {
         let (w, h) = field.footprint();
         if w == 0 || mask.len() != w as usize * h as usize {
             return None;
         }
-        let mut bounds = Self {
-            left: w.into(),
-            right: 0,
-            top: h.into(),
-            bottom: 0,
-        };
+        let mut bounds = Self::empty();
         for (i, _) in mask.iter().enumerate().filter(|(_, black)| **black) {
-            let x = (i % w as usize) as i64;
-            let y = (i / w as usize) as i64;
-            bounds.left = bounds.left.min(x);
-            bounds.right = bounds.right.max(x + 1);
-            bounds.top = bounds.top.min(y);
-            bounds.bottom = bounds.bottom.max(y + 1);
+            bounds.include((i % w as usize) as u32, (i / w as usize) as u32);
         }
         (bounds.right > 0).then_some(bounds)
     }
-    pub fn excess(self, f: &Field, [l, r, t, b]: [i64; 4], (w, h): (u32, u32)) -> [i64; 4] {
+    pub fn excess(self, f: &Field, margins: [i64; 4], size: (u32, u32)) -> [i64; 4] {
+        self.excess_at((f.x, f.y), margins, size)
+    }
+
+    pub fn excess_at(
+        self,
+        (x, y): (i64, i64),
+        [l, r, t, b]: [i64; 4],
+        (w, h): (u32, u32),
+    ) -> [i64; 4] {
+        if self.right == 0 {
+            return [0; 4];
+        }
         [
-            l.saturating_sub(f.x.saturating_add(self.left)),
-            f.x.saturating_add(self.right)
+            l.saturating_sub(x.saturating_add(self.left)),
+            x.saturating_add(self.right)
                 .saturating_sub(i64::from(w) - r),
-            t.saturating_sub(f.y.saturating_add(self.top)),
-            f.y.saturating_add(self.bottom)
+            t.saturating_sub(y.saturating_add(self.top)),
+            y.saturating_add(self.bottom)
                 .saturating_sub(i64::from(h) - b),
         ]
         .map(|x| x.max(0))

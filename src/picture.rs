@@ -7,6 +7,8 @@ use image::{
 use serde::{Deserialize, Serialize};
 use std::{path::Path, sync::Arc};
 
+pub(crate) const MAX_PIXELS: u64 = 24_000_000;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Picture {
     width: u32,
@@ -36,7 +38,7 @@ pub fn import(path: &Path, view_size: (u32, u32)) -> Result<Field, String> {
         .map_err(|_| "无法解码图片，请选择 PNG、JPEG 或 BMP。")?;
     use image::ImageDecoder;
     let (sw, sh) = decoder.dimensions();
-    if sw == 0 || sh == 0 || u64::from(sw) * u64::from(sh) > 24_000_000 {
+    if sw == 0 || sh == 0 || u64::from(sw) * u64::from(sh) > MAX_PIXELS {
         return Err("图片尺寸无效或超过 2400 万像素。".into());
     }
     let mut decoder = decoder;

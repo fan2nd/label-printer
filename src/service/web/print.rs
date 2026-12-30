@@ -1,5 +1,9 @@
 use super::*;
-use crate::print_job::{PrintJob, PrintScope};
+use crate::{
+    artwork::Error,
+    print_job::{PrintJob, PrintScope},
+    raster::Sheet,
+};
 use sha2::{Digest, Sha256};
 #[derive(Deserialize)]
 struct Layout {
@@ -41,7 +45,7 @@ impl Layout {
         }
         Ok(v)
     }
-    fn sheet(&self, i: usize, editing: bool) -> Result<(manual::Sheet, Value)> {
+    fn sheet(&self, i: usize, editing: bool) -> Result<(Sheet, Value)> {
         let m = &self.template.media;
         let mut info =
             json!({"fields":core::variable_names(&self.template),"items":[],"warnings":[]});
@@ -107,8 +111,10 @@ impl Layout {
             let svg = core::draft_svg(m, &items);
             self.model.rasterize_in_area(&svg, m, self.template.area)?
         };
-        let preview = raster::preview_png(&pixels, m, self.model.head_dots().unwrap())?;
-        Ok((manual::Sheet { pixels, preview }, info))
+        Ok((
+            Sheet::new(pixels, m, self.model.head_dots().unwrap())?,
+            info,
+        ))
     }
 }
 pub fn preview(p: &Value) -> Result<Value> {
@@ -121,37 +127,122 @@ pub fn preview(p: &Value) -> Result<Value> {
     } else {
         json!(s.preview)
     };
-    info["preview_id"] = json!(format!("{:x}", Sha256::digest(&s.pixels)));
+    info["preview_id"] = json!(s.preview_id());
     Ok(info)
 }
-fn replay(c: &Connection, id: &str, digest: &str) -> Result<bool> {
-    let previous = c
-        .query_row("select digest from web_submissions where id=?", [id], |r| {
-            r.get::<_, String>(0)
-        })
-        .optional()
-        .map_err(err)?;
-    if let Some(value) = previous {
-        if value != digest {
-            return Err("该任务编号已用于其他内容".into());
-        }
-        return Ok(true);
-    }
-    Ok(false)
+
+pub(super) struct Batch {
+    pub draft: manual::Draft,
+    pub machine: db::Machine,
+    pub sheets: Vec<Sheet>,
+    pub transport: Option<Transport>,
 }
-pub fn submit(c: &mut Connection, p: Value) -> Result<Value> {
-    let job: Uuid = decode(&p["job_id"])?;
+
+type SubmitResult<T> = std::result::Result<T, Error>;
+
+pub(super) enum StockPolicy {
+    RequireMatch,
+    EditorConfirmation,
+}
+
+fn queue_error(e: impl std::fmt::Display) -> Error {
+    Error::new("QUEUE_ERROR", e.to_string())
+}
+
+pub(super) fn target(c: &Connection, id: &str, model: Model) -> SubmitResult<db::Machine> {
+    db::machines(c)
+        .map_err(queue_error)?
+        .into_iter()
+        .find(|m| m.id == id && m.model == model && !m.ambiguous)
+        .ok_or_else(|| Error::new("MODEL_MISMATCH", "请选择对应机型的打印机"))
+}
+
+fn replay(c: &Connection, id: &str, digest: &str) -> SubmitResult<bool> {
+    let previous: Option<Option<String>> = c
+        .query_row(
+            "select digest from jobs left join web_submissions using (id) where id=?",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(queue_error)?;
+    match previous {
+        None => Ok(false),
+        Some(Some(value)) if value == digest => Ok(true),
+        Some(_) => Err(Error::new("JOB_CONFLICT", "该任务编号已用于其他内容")),
+    }
+}
+
+/// Hash the complete original request before consuming its artwork. Only the
+/// short transaction below can make a fully rendered batch visible to the worker.
+pub(super) fn submit_batch(
+    c: &mut Connection,
+    job: Uuid,
+    p: Value,
+    policy: StockPolicy,
+    prepare: impl FnOnce(&Connection, Value) -> SubmitResult<Batch>,
+) -> SubmitResult<Value> {
     let id = job.to_string();
-    let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&p).map_err(err)?));
+    let mut hasher = Sha256::new();
+    serde_json::to_writer(&mut hasher, &p).map_err(queue_error)?;
+    let digest = format!("{:x}", hasher.finalize());
     if replay(c, &id, &digest)? {
         return Ok(json!({"id":id}));
     }
+
+    let Batch {
+        draft,
+        machine,
+        sheets,
+        transport,
+    } = prepare(c, p)?;
+    let tx = c
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(queue_error)?;
+    if !replay(&tx, &id, &digest)? {
+        let mut live = target(&tx, &machine.id, draft.model)?;
+        if live.media != machine.media || live.material != machine.material {
+            return Err(Error::new(
+                "MEDIA_MISMATCH",
+                "装纸登记已变化，请核对后再确认",
+            ));
+        }
+        let stock = draft.media.id.to_string();
+        if live.media.as_ref() != Some(&stock) {
+            match policy {
+                StockPolicy::RequireMatch => {
+                    return Err(Error::new("MEDIA_MISMATCH", "请核对设备登记的装纸"))
+                }
+                StockPolicy::EditorConfirmation => {
+                    super::super::set_stock(&tx, &live.id, draft.media.id, "")
+                        .map_err(queue_error)?;
+                    live.media = Some(stock);
+                    live.material.clear();
+                }
+            }
+        }
+        manual::insert_local(&tx, &draft, &live, &sheets, transport, job).map_err(queue_error)?;
+        tx.execute(
+            "insert into web_submissions(id,digest) values(?,?)",
+            params![id, digest],
+        )
+        .map_err(queue_error)?;
+    }
+    tx.commit().map_err(queue_error)?;
+    Ok(json!({"id":id}))
+}
+
+pub fn submit(c: &mut Connection, p: Value) -> Result<Value> {
+    let job: Uuid = decode(&p["job_id"])?;
+    submit_batch(c, job, p, StockPolicy::EditorConfirmation, |c, p| {
+        prepare_template(c, p).map_err(|e| Error::new("INVALID_TEMPLATE", e))
+    })
+    .map_err(|e| e.error)
+}
+
+fn prepare_template(c: &Connection, p: Value) -> Result<Batch> {
     let v = Layout::parse(&p)?;
-    let target = required(&p, "device")?;
-    let m = db::machines(c)?
-        .into_iter()
-        .find(|m| m.id == target && m.model == v.model && !m.ambiguous)
-        .ok_or("请选择对应机型的打印机")?;
+    let m = target(c, required(&p, "device")?, v.model).map_err(|e| e.error)?;
     let stock = &v.template.media;
     if !media_list()?
         .iter()
@@ -189,7 +280,7 @@ pub fn submit(c: &mut Connection, p: Value) -> Result<Value> {
         if n == v.index
             && p["preview_id"]
                 .as_str()
-                .is_some_and(|hash| hash != format!("{:x}", Sha256::digest(&s.pixels)))
+                .is_some_and(|hash| hash != s.preview_id())
         {
             return Err("点阵已变化，请刷新预览后再打印".into());
         }
@@ -202,19 +293,12 @@ pub fn submit(c: &mut Connection, p: Value) -> Result<Value> {
         title: v.template.name,
         copies: plan.copies,
     };
-    let tx = c
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(err)?;
-    if !replay(&tx, &id, &digest)? {
-        manual::insert_local(&tx, &draft, Some(&m), &sheets, v.transport, job)?;
-        tx.execute(
-            "insert into web_submissions values(?,?)",
-            params![id, digest],
-        )
-        .map_err(err)?;
-    }
-    tx.commit().map_err(err)?;
-    Ok(json!({"id":id}))
+    Ok(Batch {
+        draft,
+        machine: m,
+        sheets,
+        transport: v.transport,
+    })
 }
 #[cfg(test)]
 mod tests {

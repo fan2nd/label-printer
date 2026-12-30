@@ -143,6 +143,147 @@ CLI 和任务 JSON 使用同一范围规则。例如 `--area 2,1,18,10` 对应 `
 
 先查询设备和目录，用 `model`、完整 `template`、`rows` 和从零开始的 `index` 预览。打印时传入设备 UUID `device`、新任务 UUID `job_id` 和预览返回的 `preview_id`。批量时设 `all: true` 和 `copies`。断线后使用 `job` 按 `id` 查询，原参数同号重试不会重复入队，改稿需换号。
 
+### 通用标签打印
+
+使用 `Content-Type: application/json`，五个接口均为 POST。保留原模板接口，以下两种格式只在 HTTP API 中声明。
+
+| 路径 | 调用方式 |
+| --- | --- |
+| `/api/catalog` | 发送 `{}`，检查顶层 `formats` 包含所需格式。每项 `media[]` 的 `model` 表示机型，`media.id` 为纸型 UUID，`media` 中也有毫米尺寸、DPI、可打点数及刀模。 |
+| `/api/preview` | 每次传一页。无需设备，返回 PNG 数据 URL、最终打印点阵的 SHA-256 摘要 `preview_id` 和警告数组。 |
+| `/api/devices` | 发送 `{}`，从返回数组中选择机型匹配、身份明确且已登记该纸型的设备，使用它的 `id` 和 `media`。 |
+| `/api/print` | 传设备、任务 UUID 和 `pages`。每页包含预览时的原文及对应摘要。返回 `id` 表示已入队。 |
+| `/api/job` | 发送 `{"id":"任务UUID"}`，查看 `phase`、`reason`、`done`、`total` 和 `attempts` 中的逐张记录。 |
+
+**尺寸约定**　以标签左上角为原点，X 沿走纸长向右，Y 沿纸宽向下，单位为 mm。按纸面坐标返回 PNG，独立于编辑器旋转。P0 的 12 × 30 mm 使用 `0 0 30 12`，P2 的 40 × 30 mm 使用 `0 0 30 40`。纸型决定实际点阵和裁切方式。安全边界只提示。
+
+下面两个示例使用内置 P0 纸型。PNG 载荷省略，摘要来自本机模拟测试。实际调用请使用本次预览返回的摘要、目标设备 UUID 和新生成的任务 UUID。
+
+#### 整张 SVG svg-v1
+
+箭头占用一张 P0 的 12 × 30 mm 纸。先提交 `POST /api/preview`。
+
+```json
+{
+  "format": "svg-v1",
+  "model": "P0",
+  "media_id": "50919b0f-87e0-4230-a14c-05e23811ba62",
+  "svg": "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 12'><path d='M3 5H21V2L27 6L21 10V7H3Z'/></svg>"
+}
+```
+
+预览返回以下 JSON。
+
+```json
+{
+  "image": "data:image/png;base64,…",
+  "preview_id": "2676b2164fbbb4191969cdacba86c7f156c3996931baa9f48538760b963063c6",
+  "warnings": []
+}
+```
+
+调用方确认后提交 `POST /api/print`。
+
+```json
+{
+  "format": "svg-v1",
+  "model": "P0",
+  "media_id": "50919b0f-87e0-4230-a14c-05e23811ba62",
+  "device": "72a149fe-ff60-4c90-afca-a56e996fd091",
+  "job_id": "a634e71a-ccbf-4a33-b840-fc5180d053d7",
+  "copies": 1,
+  "pages": [
+    {
+      "svg": "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 12'><path d='M3 5H21V2L27 6L21 10V7H3Z'/></svg>",
+      "preview_id": "2676b2164fbbb4191969cdacba86c7f156c3996931baa9f48538760b963063c6"
+    }
+  ]
+}
+```
+
+入队成功返回 `{"id":"a634e71a-ccbf-4a33-b840-fc5180d053d7"}`。
+
+#### 区域图文 regions-v1
+
+文字、分隔线和第二行文字分占三个区域，区域内的 SVG 使用局部坐标。先提交 `POST /api/preview`。
+
+```json
+{
+  "format": "regions-v1",
+  "model": "P0",
+  "media_id": "50919b0f-87e0-4230-a14c-05e23811ba62",
+  "regions": [
+    {"type":"text","x":1,"y":1,"w":28,"h":6,"text":"SS8050"},
+    {"type":"svg","x":1,"y":7,"w":28,"h":0.5,"svg":"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 0.5'><rect y='0.125' width='28' height='0.25'/></svg>"},
+    {"type":"text","x":1,"y":8,"w":28,"h":3,"text":"UMW · NPN"}
+  ]
+}
+```
+
+预览返回以下 JSON。
+
+```json
+{
+  "image": "data:image/png;base64,…",
+  "preview_id": "19d128ff7a245bd5f41eb5b6cac17928ee08e6843e4f110ada26b24f1313716e",
+  "warnings": []
+}
+```
+
+调用方确认后提交 `POST /api/print`。
+
+```json
+{
+  "format": "regions-v1",
+  "model": "P0",
+  "media_id": "50919b0f-87e0-4230-a14c-05e23811ba62",
+  "device": "72a149fe-ff60-4c90-afca-a56e996fd091",
+  "job_id": "e4bc89f7-7993-4812-bbf2-fc6ec270b163",
+  "copies": 1,
+  "pages": [
+    {
+      "regions": [
+        {"type":"text","x":1,"y":1,"w":28,"h":6,"text":"SS8050"},
+        {"type":"svg","x":1,"y":7,"w":28,"h":0.5,"svg":"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 0.5'><rect y='0.125' width='28' height='0.25'/></svg>"},
+        {"type":"text","x":1,"y":8,"w":28,"h":3,"text":"UMW · NPN"}
+      ],
+      "preview_id": "19d128ff7a245bd5f41eb5b6cac17928ee08e6843e4f110ada26b24f1313716e"
+    }
+  ]
+}
+```
+
+入队成功返回 `{"id":"e4bc89f7-7993-4812-bbf2-fc6ec270b163"}`。
+
+#### 图文和尺寸校验
+
+- 整页 SVG 的 `viewBox` 为 `0 0 走纸长 纸宽`。区域 SVG 为 `0 0 w h`。缺少时按对应尺寸补齐。根节点的宽高可省略，显式尺寸须匹配。尺寸不符直接拒绝。
+- SVG 文字须转为路径。允许内部引用和内嵌图片，拒绝脚本、外部资源、本地文件及外部实体。内嵌 SVG 同样检查。
+- 区域 `x/y/w/h` 可使用小数，宽高须为正数，换算后至少各占一个点。区域须位于纸内。按数组顺序绘制，后绘制的区域覆盖前面内容，透明位置保留下层。
+- `text` 按原文渲染，含花括号的内容也按字面打印。内置思源黑体按实际墨点自动选取可容纳的最大字号，水平、垂直居中。支持显式换行、中文自然换行、英文按词换行和已知料号断点。最低 16 点仍放不下会报错。
+- 单个请求沿用 64 MiB 上限。每个文字区域使用现有 4096 字节限制。单个 SVG 的内嵌位图解码与图案渲染分别按 2400 万像素预算检查，内嵌 SVG 文档递归最多 16 层。
+
+#### 批量与重试
+
+同一请求共用 `format`、机型、设备和纸型。单页也放入 `pages`。多页分别预览，确认后按顺序加入数组。`copies` 默认为 1，按页连续出纸。例如 A、B 各两份的顺序为 A、A、B、B。含份数每批最多 500 张。
+
+每页重新渲染并核对摘要，任意一页失败整批不入队。装纸以设备登记为准，未登记或纸型不符时拒绝，无法通过 `confirm_stock` 修改登记。设备离线时沿用队列重连，手动断开时等待用户连接。入队后换纸会等待恢复原装纸。实际出纸中断时请核对逐张回执。
+
+断线时使用相同的 `job_id` 和原请求重试。已接收的任务返回原编号，改动内容后复用编号会收到 `JOB_CONFLICT`。改稿请重新预览并换新编号。
+
+内容校验失败返回 HTTP 400，`page` 和 `region` 从 1 开始，按错误位置提供。以下示例表示第二页的第二个区域尺寸不符。
+
+```json
+{
+  "code": "MEDIA_SIZE_MISMATCH",
+  "error": "第 2 页，第 2 个区域，SVG 尺寸须为 28 × 2 mm，viewBox 应为 0 0 28 2",
+  "page": 2,
+  "region": 2
+}
+```
+
+完整错误码和验证记录见[通用打印接口设计](dhf/HTTP-ARTWORK-001.md)。
+
 ## 设备准入与第三方协议资料
 
 准入依据是打印 API 完全透明：上位机使用的命令格式、图像编码、传输过程以及成功状态的含义均可审阅。项目独立实现或使用授权明确的开源代码，打印链路无需厂商闭源 SDK。

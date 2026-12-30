@@ -4,6 +4,8 @@
 )]
 
 mod area;
+#[cfg(feature = "desktop")]
+mod artwork;
 #[cfg(feature = "ble")]
 mod ble_connection;
 mod breaks;

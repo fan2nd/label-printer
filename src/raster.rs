@@ -157,6 +157,21 @@ pub(crate) fn pack_rotated(
     }
     let mut pix = Pixmap::new(along, across).ok_or("无法分配打印缓冲区。")?;
     resvg::render(&tree, Transform::identity(), &mut pix.as_mut());
+    pack_pixmap(&pix, head_dots, skip_feed_dots, cut, |_, _| {})
+}
+
+/// Convert an already composited paper image to the rows sent to the print head.
+pub(crate) fn pack_pixmap(
+    pix: &Pixmap,
+    head_dots: u32,
+    skip_feed_dots: usize,
+    cut: &crate::stock::Cut,
+    mut on_ink: impl FnMut(u32, u32),
+) -> Result<Vec<u8>, String> {
+    let (along, across) = (pix.width(), pix.height());
+    if across > head_dots {
+        return Err("标签超过打印头宽度".into());
+    }
     let along = along as usize;
     let across = across as usize;
     let head_dots = head_dots as usize;
@@ -180,11 +195,32 @@ pub(crate) fn pack_rotated(
                     across as u32,
                 )
             {
+                on_ink((source_x - skip_feed_dots) as u32, source_y as u32);
                 rotated[(source_x - skip_feed_dots) * stride + x / 8] |= 0x80 >> (x % 8);
             }
         }
     }
     Ok(rotated)
+}
+
+/// The queue stores this exact pair. The PNG always comes from the packed rows.
+#[cfg(feature = "desktop")]
+pub(crate) struct Sheet {
+    pub pixels: Vec<u8>,
+    pub preview: String,
+}
+
+#[cfg(feature = "desktop")]
+impl Sheet {
+    pub fn new(pixels: Vec<u8>, media: &Media, head: u32) -> Result<Self, String> {
+        let preview = preview_png(&pixels, media, head)?;
+        Ok(Self { pixels, preview })
+    }
+
+    pub fn preview_id(&self) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(&self.pixels))
+    }
 }
 
 /// Rotate the transmitted head rows back to canvas orientation. Hardware feed

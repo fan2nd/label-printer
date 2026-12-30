@@ -16,6 +16,7 @@ use tokio::{
     time::{sleep, Duration},
 };
 use uuid::Uuid;
+mod artwork;
 mod mcp;
 mod print;
 use std::{num::NonZeroU16, sync::OnceLock};
@@ -145,8 +146,36 @@ async fn api(headers: HeaderMap, Path(method): Path<String>, Json(p): Json<Value
     if !same_origin(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    if matches!(method.as_str(), "preview" | "print") && p.get("format").is_some() {
+        use crate::artwork::Error;
+        let result = tokio::task::spawn_blocking(move || {
+            let mut c = db::open().map_err(|e| Error::new("QUEUE_ERROR", e))?;
+            artwork::dispatch(&mut c, &method, p)
+        })
+        .await;
+        return match result
+            .unwrap_or_else(|_| Err(Error::new("INTERNAL_ERROR", "操作未完成，请重试")))
+        {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => {
+                let status = match e.code {
+                    "QUEUE_ERROR" | "CATALOG_ERROR" | "RENDER_ERROR" | "INTERNAL_ERROR" => {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    }
+                    _ => StatusCode::BAD_REQUEST,
+                };
+                (status, Json(e)).into_response()
+            }
+        };
+    }
+    let is_catalog = method == "catalog";
     match execute(method, p).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(mut v) => {
+            if is_catalog {
+                v["formats"] = json!(artwork::FORMATS);
+            }
+            Json(v).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error":e}))).into_response(),
     }
 }

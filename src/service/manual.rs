@@ -13,43 +13,25 @@ pub struct Draft {
     pub title: String,
     pub copies: usize,
 }
-#[derive(Clone, PartialEq)]
-pub(super) struct Sheet {
-    pub(super) pixels: Vec<u8>,
-    pub(super) preview: String,
-}
+/// Enqueue only an already verified device and roll. Paper changes belong
+/// exclusively to the editor's confirmed stock-change operation.
 pub(super) fn insert_local(
     tx: &rusqlite::Transaction<'_>,
     d: &Draft,
-    machine: Option<&Machine>,
-    sheets: &[Sheet],
+    machine: &Machine,
+    sheets: &[crate::raster::Sheet],
     transport: Option<Transport>,
     id: Uuid,
-) -> Result<String> {
+) -> Result<()> {
     let stock = d.media.id.to_string();
-    let id_target = machine.map(|m| m.id.as_str());
-    let material = if let Some(m) = machine {
-        let live = db::machines(tx)?
-            .into_iter()
-            .find(|v| v.id == m.id && v.model == m.model && !v.ambiguous)
-            .ok_or("设备身份已变，请重新选机")?;
-        if live.media != m.media || live.material != m.material {
-            return Err("装纸登记已变化，请核对后再确认".into());
-        }
-        if live.media.as_ref() != Some(&stock) {
-            tx.execute(
-                "update machines set media=?,material='' where id=?",
-                params![stock, m.id],
-            )
-            .map_err(err)?;
-            String::new()
-        } else {
-            live.material
-        }
-    } else {
-        String::new()
-    };
-    let r:Request=serde_json::from_value(serde_json::json!({"job_id":id,"device":id_target,"model":machine.map(|m|m.model).unwrap_or(d.model),"media":stock,"material":material,"title":d.title,"area":d.area,"copies":d.copies,"transport":transport})).map_err(err)?;
+    let id_target = &machine.id;
+    let material = &machine.material;
+    let r: Request = serde_json::from_value(serde_json::json!({
+        "job_id": id, "device": id_target, "model": d.model, "media": stock,
+        "material": material, "title": d.title, "area": d.area,
+        "copies": d.copies, "transport": transport
+    }))
+    .map_err(err)?;
     db::insert_request(tx, &r, "手动打印", &serde_json::to_string(&r).map_err(err)?)?;
     let id = id.to_string();
     for (i, s) in sheets.iter().enumerate() {
@@ -62,7 +44,7 @@ pub(super) fn insert_local(
         }
     }
     tx.execute("update jobs set machine=?,planned_media=?,planned_material=?,total=?,phase='ready' where id=?",params![id_target,stock,material,sheets.len()*d.copies,id]).map_err(err)?;
-    Ok(id)
+    Ok(())
 }
 
 pub fn progress(id: &str) -> Result<(String, usize, usize, String)> {
