@@ -5,6 +5,16 @@ use resvg::{
     usvg::{Options, Tree},
 };
 
+fn luma(px: &[u8]) -> u32 {
+    299 * u32::from(px[0]) + 587 * u32::from(px[1]) + 114 * u32::from(px[2])
+}
+
+/// tiny-skia stores premultiplied RGBA. Measure each layer against white
+/// without counting ink from any of the layers underneath.
+pub(crate) fn ink_on_white(px: &[u8]) -> bool {
+    luma(px) + 1000 * u32::from(255 - px[3]) < 128_000
+}
+
 pub(crate) fn ink_mask(svg: &str) -> Result<Vec<bool>, String> {
     let options = Options::default();
     let tree = Tree::from_str(svg, &options).map_err(|_| "无法解析元素图像。")?;
@@ -12,11 +22,7 @@ pub(crate) fn ink_mask(svg: &str) -> Result<Vec<bool>, String> {
     let mut pix = Pixmap::new(size.width(), size.height()).ok_or("无法分配元素图像。")?;
     pix.fill(resvg::tiny_skia::Color::WHITE);
     resvg::render(&tree, Transform::identity(), &mut pix.as_mut());
-    Ok(pix
-        .data()
-        .chunks_exact(4)
-        .map(|p| 299 * u32::from(p[0]) + 587 * u32::from(p[1]) + 114 * u32::from(p[2]) < 128_000)
-        .collect())
+    Ok(pix.data().chunks_exact(4).map(ink_on_white).collect())
 }
 
 /// A movable editor layer contains all ink, before paper and output-window clipping.
@@ -184,10 +190,8 @@ pub(crate) fn pack_pixmap(
         let x = left_margin + across - 1 - source_y;
         for source_x in skip_feed_dots..along {
             let i = 4 * (source_y * along + source_x);
-            let dark =
-                299 * u32::from(px[i]) + 587 * u32::from(px[i + 1]) + 114 * u32::from(px[i + 2]);
             if px[i + 3] > 32
-                && dark < 128_000
+                && luma(&px[i..]) < 128_000
                 && cut.inside_die(
                     (source_x - skip_feed_dots) as u32,
                     source_y as u32,

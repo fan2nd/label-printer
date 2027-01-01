@@ -1,37 +1,37 @@
 //! External SVGs are parsed independently from the editor's trusted artwork.
-//! SVG user units are mm. Only the final transform maps these units to dots.
+//! The sheet uses mm. A region may carry an independent SVG coordinate system.
 use super::Error;
 use crate::picture::MAX_PIXELS;
 use data_url::DataUrl;
 use image::{ImageDecoder, ImageFormat, ImageReader};
 use resvg::{
-    tiny_skia::{IntRect, Pixmap, PixmapPaint, Transform},
+    tiny_skia::{NonZeroRect, Pixmap, Transform},
     usvg::{self, ImageKind, Tree},
 };
 use roxmltree::{Document, Node};
 use std::{collections::HashMap, io::Cursor, sync::Arc};
 
-pub(super) fn paint(
-    svg: &str,
-    size_mm: (f64, f64),
-    rect: IntRect,
-    canvas: &mut Pixmap,
-) -> Result<(), Error> {
-    let layer = render(svg, size_mm, (rect.width(), rect.height()))?;
-    canvas.draw_pixmap(
-        rect.x(),
-        rect.y(),
-        layer.as_ref(),
-        &PixmapPaint::default(),
-        Transform::identity(),
-        None,
-    );
-    Ok(())
+#[derive(Clone, Copy)]
+pub(super) enum Viewport {
+    Sheet(f64, f64),
+    Region(f64, f64),
 }
 
-fn render(svg: &str, size_mm: (f64, f64), size_dots: (u32, u32)) -> Result<Pixmap, Error> {
+impl Viewport {
+    fn size(self) -> (f64, f64) {
+        match self {
+            Self::Sheet(w, h) | Self::Region(w, h) => (w, h),
+        }
+    }
+}
+
+pub(super) fn render(
+    svg: &str,
+    viewport: Viewport,
+    size_dots: (u32, u32),
+) -> Result<Pixmap, Error> {
     let mut decode_budget = MAX_PIXELS;
-    let tree = parse(svg, Some(size_mm), 0, &mut decode_budget)?;
+    let tree = parse(svg, Some(viewport), 0, &mut decode_budget)?;
     let (w, h) = size_dots;
     let transform = Transform::from_scale(
         w as f32 / tree.size().width(),
@@ -72,24 +72,6 @@ fn dimension_error((w, h): (f64, f64)) -> Error {
 }
 
 fn validate_size(root: Node, size: (f64, f64)) -> Result<(), Error> {
-    if let Some(value) = root.attribute("viewBox") {
-        let mut values = value
-            .split(|c: char| c.is_ascii_whitespace() || c == ',')
-            .filter(|s| !s.is_empty())
-            .map(|s| s.parse::<f64>());
-        for expected in [0., 0., size.0, size.1] {
-            let actual = values
-                .next()
-                .and_then(Result::ok)
-                .ok_or_else(|| invalid("SVG viewBox 须包含四个数值"))?;
-            if actual != expected {
-                return Err(dimension_error(size));
-            }
-        }
-        if values.next().is_some() {
-            return Err(invalid("SVG viewBox 须包含四个数值"));
-        }
-    }
     // usvg handles the XML attributes but ignores CSS width and height.
     let style = root.attribute("style").unwrap_or_default();
     for (key, expected) in [("width", size.0), ("height", size.1)] {
@@ -107,9 +89,57 @@ fn validate_size(root: Node, size: (f64, f64)) -> Result<(), Error> {
     Ok(())
 }
 
+fn normalize(svg: &str, root: Node, viewport: Viewport) -> Result<Option<String>, Error> {
+    let (w, h) = viewport.size();
+    let start = root.range().start;
+    // Locate the end of the qualified name, including any namespace prefix.
+    let end = svg[start..]
+        .find(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>'))
+        .ok_or_else(|| invalid("缺少 SVG 根元素"))?
+        + start;
+    let Some(value) = root.attribute("viewBox") else {
+        validate_size(root, (w, h))?;
+        let mut xml = svg.to_owned();
+        xml.insert_str(end, &format!(" viewBox='0 0 {w} {h}'"));
+        return Ok(Some(xml));
+    };
+    let mut values = svgtypes::NumberListParser::from(value);
+    let mut bounds = [0.; 4];
+    for n in &mut bounds {
+        *n = values
+            .next()
+            .and_then(Result::ok)
+            .ok_or_else(|| invalid("SVG viewBox 须包含四个数值"))?;
+    }
+    let [x, y, width, height] = bounds.map(|v| v as f32);
+    if values.next().is_some() || NonZeroRect::from_xywh(x, y, width, height).is_none() {
+        return Err(invalid("SVG viewBox 须包含四个有限数值，宽高须为正数"));
+    }
+    if matches!(viewport, Viewport::Sheet(..)) {
+        if bounds != [0., 0., w, h] {
+            return Err(dimension_error((w, h)));
+        }
+        validate_size(root, (w, h))?;
+        return Ok(None);
+    }
+
+    // Only the region determines physical size. Let usvg apply xMidYMid meet
+    // to the original viewBox, including its origin and nested transforms.
+    let mut xml = svg.to_owned();
+    for attr in root.attributes().rev() {
+        if attr.namespace().is_none()
+            && matches!(attr.name(), "width" | "height" | "preserveAspectRatio")
+        {
+            xml.replace_range(attr.range(), "");
+        }
+    }
+    xml.insert_str(end, &format!(" width='{w}' height='{h}'"));
+    Ok(Some(xml))
+}
+
 fn parse(
     svg: &str,
-    size_mm: Option<(f64, f64)>,
+    viewport: Option<Viewport>,
     depth: usize,
     decode_budget: &mut u64,
 ) -> Result<Tree, Error> {
@@ -127,29 +157,19 @@ fn parse(
     {
         return Err(invalid("根元素必须为 SVG"));
     }
-    // Without an explicit viewport usvg infers one from the ink bounds.
-    // Supply the physical viewport instead, including for prefixed <svg:svg>.
-    let mut normalized;
-    let doc = if let Some((w, h)) = size_mm {
-        validate_size(root, (w, h))?;
-        if root.has_attribute("viewBox") {
-            doc
-        } else {
-            let start = root.range().start;
-            let end = svg[start..]
-                .find(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>'))
-                .ok_or_else(|| invalid("缺少 SVG 根元素"))?;
-            normalized = svg.to_owned();
-            normalized.insert_str(start + end, &format!(" viewBox='0 0 {w} {h}'"));
-            document(&normalized)?
-        }
-    } else {
-        doc
+    // Check the original attributes before normalizing the region viewport.
+    let images = preflight(&doc, depth, decode_budget)?;
+    let normalized = viewport
+        .map(|v| normalize(svg, root, v))
+        .transpose()?
+        .flatten();
+    let doc = match normalized.as_deref() {
+        Some(xml) => document(xml)?,
+        None => doc,
     };
 
     // Resolve only resources that passed the same preflight as the document.
     // usvg's default string resolver opens arbitrary filesystem paths.
-    let images = preflight(&doc, depth, decode_budget)?;
     let options = usvg::Options {
         dpi: 25.4,
         image_href_resolver: usvg::ImageHrefResolver {
@@ -159,7 +179,7 @@ fn parse(
         ..Default::default()
     };
     let tree = Tree::from_xmltree(&doc, &options).map_err(|_| invalid("SVG 结构或尺寸无效"))?;
-    if let Some((w, h)) = size_mm {
+    if let Some((w, h)) = viewport.map(Viewport::size) {
         // Check the renderer resolved this viewport too. usvg uses f32 here.
         let close = |a: f32, b: f64| (a - b as f32).abs() <= 4. * f32::EPSILON * a;
         if !close(tree.size().width(), w) || !close(tree.size().height(), h) {
@@ -362,7 +382,7 @@ mod tests {
     use base64::{engine::general_purpose::STANDARD, Engine};
 
     fn page(source: &str) -> Result<Pixmap, Error> {
-        render(source, (30., 12.), (240, 96))
+        render(source, Viewport::Sheet(30., 12.), (240, 96))
     }
 
     #[test]
@@ -382,6 +402,69 @@ mod tests {
             assert_eq!(dot(231, 87), 255);
             assert_eq!(dot(232, 88), 0);
         }
+    }
+
+    #[test]
+    fn region_uses_its_own_viewbox_and_centres_both_axes_without_stretching() {
+        for (size, bounds) in [((128, 80), (24, 0, 104, 80)), ((80, 128), (0, 24, 80, 104))] {
+            let view = Viewport::Region(size.0 as f64 / 8., size.1 as f64 / 8.);
+            let layer = render(
+                "<svg width='240px' height='20' preserveAspectRatio='none' viewBox='-20 10 100 100'><rect x='-20' y='10' width='100' height='100'/></svg>",
+                view, size
+            ).unwrap();
+            let (left, top, right, bottom) = bounds;
+            for y in 0..size.1 {
+                for x in 0..size.0 {
+                    assert_eq!(
+                        layer.pixel(x, y).unwrap().alpha() != 0,
+                        (left..right).contains(&x) && (top..bottom).contains(&y),
+                        "{x} {y}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn region_and_whole_sheet_use_distinct_viewbox_rules() {
+        let svg = "<svg viewBox='0 0 160 100'><rect x='10' y='20' width='120' height='30'/></svg>";
+        let target = Viewport::Region(16., 10.);
+        let dots = (128, 80);
+        let local = render(svg, target, dots).unwrap();
+        let mm = render(
+            "<svg viewBox='0 0 16 10'><rect x='1' y='2' width='12' height='3'/></svg>",
+            target,
+            dots,
+        )
+        .unwrap();
+        assert_eq!(local.data(), mm.data());
+        assert_eq!(
+            render(svg, Viewport::Sheet(16., 10.), dots)
+                .unwrap_err()
+                .code,
+            "MEDIA_SIZE_MISMATCH"
+        );
+        for value in [
+            "0 0 0 1",
+            "0 0 -5 2",
+            "0 0 1e90 4",
+            "0 0 1",
+            "0 0 1 2 3",
+            "NaN 0 1 1",
+        ] {
+            let input = format!("<svg viewBox='{value}'/>");
+            assert_eq!(
+                render(&input, target, dots).unwrap_err().code,
+                "INVALID_SVG",
+                "{value}"
+            );
+        }
+        assert_eq!(
+            render("<svg viewBox='0 0 80 50'><script/></svg>", target, dots)
+                .unwrap_err()
+                .code,
+            "UNSAFE_SVG"
+        );
     }
 
     #[test]

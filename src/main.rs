@@ -14,7 +14,6 @@ mod cli;
 mod core;
 #[cfg(feature = "desktop")]
 mod device;
-mod editor;
 #[cfg(feature = "ble")]
 mod p0;
 #[cfg(feature = "ble")]

@@ -153,9 +153,25 @@ pub(super) fn dispatch(c: &mut Connection, method: &str, p: Value) -> Result<Val
             let rendered = paper.render(p).map_err(|e| e.at_page(1))?;
             let margins = safety::load(paper.model, paper.media.id)
                 .map_err(|e| Error::new("CATALOG_ERROR", e))?;
+            let dots = margins.dots(&paper.media);
+            let size = paper.media.canvas_size();
+            // Invalid regions and text overflow already return a page/region error.
+            let items: Vec<_> = rendered
+                .items
+                .iter()
+                .map(|item| {
+                    json!({
+                        "error": null,
+                        "outside": item.outside,
+                        "overflow": false,
+                        "excess": item.ink.excess_at((0, 0), dots, size)
+                    })
+                })
+                .collect();
             Ok(json!({
                 "image": rendered.sheet.preview,
                 "preview_id": rendered.sheet.preview_id(),
+                "items": items,
                 "warnings": rendered.warnings(&paper.media, margins)
             }))
         }

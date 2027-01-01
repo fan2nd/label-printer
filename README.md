@@ -73,7 +73,7 @@ LabelPrinter print p2 ble --template label.json
 
 首次使用时模板库为空。「新建」沿用当前纸张规格并打开空白画布。自行排版后点「保存」并命名。「打开」只列出当前规格的用户模板，也可以导入 JSON 模板。修改已保存的模板后再次保存会更新原件，用「另存为」可以保留独立副本。
 
-网页、CLI 和 MCP 的 `catalog` 共用打印中心的 `data/templates.json`。以前保存或导出的模板仍可使用。仅存在于旧版内置列表的模板已移除。为兼容 Vault，目录中的 `presets` 始终返回空数组，用户模板列在 `templates` 中。
+网页、CLI 和 MCP 共用打印中心的 `data/templates.json`。目录的 `templates` 只包含用户模板。以前保存或导出的模板仍可使用。
 
 在打印中心所在电脑上，`LabelPrinter templates` 列出用户模板，`--saved` 按名称载入。文件模板和本机模板都可重复使用 `--set 字段=值` 填写变量，用 `--seq` 设置本张序号。例如，先在 P2 的画布上添加文字 `{名称} {seq}` 并保存为「物料标签」，再运行以下命令。
 
@@ -150,7 +150,7 @@ CLI 和任务 JSON 使用同一范围规则。例如 `--area 2,1,18,10` 对应 `
 | 路径 | 调用方式 |
 | --- | --- |
 | `/api/catalog` | 发送 `{}`，检查顶层 `formats` 包含所需格式。每项 `media[]` 的 `model` 表示机型，`media.id` 为纸型 UUID，`media` 中也有毫米尺寸、DPI、可打点数及刀模。 |
-| `/api/preview` | 每次传一页。无需设备，返回 PNG 数据 URL、最终打印点阵的 SHA-256 摘要 `preview_id` 和警告数组。 |
+| `/api/preview` | 每次传一页。无需设备，返回 PNG 数据 URL、最终打印点阵的 SHA-256 摘要 `preview_id`、逐区域结果 `items` 和警告数组 `warnings`。 |
 | `/api/devices` | 发送 `{}`，从返回数组中选择机型匹配、身份明确且已登记该纸型的设备，使用它的 `id` 和 `media`。 |
 | `/api/print` | 传设备、任务 UUID 和 `pages`。每页包含预览时的原文及对应摘要。返回 `id` 表示已入队。 |
 | `/api/job` | 发送 `{"id":"任务UUID"}`，查看 `phase`、`reason`、`done`、`total` 和 `attempts` 中的逐张记录。 |
@@ -178,6 +178,9 @@ CLI 和任务 JSON 使用同一范围规则。例如 `--area 2,1,18,10` 对应 `
 {
   "image": "data:image/png;base64,…",
   "preview_id": "2676b2164fbbb4191969cdacba86c7f156c3996931baa9f48538760b963063c6",
+  "items": [
+    {"error":null,"outside":false,"overflow":false,"excess":[0,0,0,0]}
+  ],
   "warnings": []
 }
 ```
@@ -226,6 +229,11 @@ CLI 和任务 JSON 使用同一范围规则。例如 `--area 2,1,18,10` 对应 `
 {
   "image": "data:image/png;base64,…",
   "preview_id": "19d128ff7a245bd5f41eb5b6cac17928ee08e6843e4f110ada26b24f1313716e",
+  "items": [
+    {"error":null,"outside":false,"overflow":false,"excess":[0,0,0,0]},
+    {"error":null,"outside":false,"overflow":false,"excess":[0,0,0,0]},
+    {"error":null,"outside":false,"overflow":false,"excess":[0,0,0,0]}
+  ],
   "warnings": []
 }
 ```
@@ -257,7 +265,9 @@ CLI 和任务 JSON 使用同一范围规则。例如 `--area 2,1,18,10` 对应 `
 
 #### 图文和尺寸校验
 
-- 整页 SVG 的 `viewBox` 为 `0 0 走纸长 纸宽`。区域 SVG 为 `0 0 w h`。缺少时按对应尺寸补齐。根节点的宽高可省略，显式尺寸须匹配。尺寸不符直接拒绝。
+- 整页 SVG 的 `viewBox` 为 `0 0 走纸长 纸宽`。省略时按纸型补齐。显式宽高和坐标范围必须与纸型一致，尺寸不符直接拒绝。
+- 区域 SVG 的物理尺寸由 `w` 和 `h` 确定。可使用独立的 `viewBox`，例如将 `0 0 160 100` 放入 16 × 10 mm 的区域。原点可偏移，宽高须为正。按比例居中适配，多出的空间留白。未提供 `viewBox` 时使用 `0 0 w h`，显式宽高须匹配区域。
+- `items` 按输入顺序返回，整页 SVG 对应一项，混排中的空文字区域也保留一项。`outside` 表示该层有墨点落在打印头范围或刀模之外。`excess` 依次给出左、右、上、下超出安全边界的点数，逐层独立测量。整页 `warnings` 按叠放裁切后的实际可见墨点计算。文字溢出或区域无效时直接返回 HTTP 400。
 - SVG 文字须转为路径。允许内部引用和内嵌图片，拒绝脚本、外部资源、本地文件及外部实体。内嵌 SVG 同样检查。
 - 区域 `x/y/w/h` 可使用小数，宽高须为正数，换算后至少各占一个点。区域须位于纸内。按数组顺序绘制，后绘制的区域覆盖前面内容，透明位置保留下层。
 - `text` 按原文渲染，含花括号的内容也按字面打印。内置思源黑体按实际墨点自动选取可容纳的最大字号，水平、垂直居中。支持显式换行、中文自然换行、英文按词换行和已知料号断点。最低 16 点仍放不下会报错。
@@ -271,12 +281,12 @@ CLI 和任务 JSON 使用同一范围规则。例如 `--area 2,1,18,10` 对应 `
 
 断线时使用相同的 `job_id` 和原请求重试。已接收的任务返回原编号，改动内容后复用编号会收到 `JOB_CONFLICT`。改稿请重新预览并换新编号。
 
-内容校验失败返回 HTTP 400，`page` 和 `region` 从 1 开始，按错误位置提供。以下示例表示第二页的第二个区域尺寸不符。
+内容校验失败返回 HTTP 400，`page` 和 `region` 从 1 开始，按错误位置提供。以下示例表示第二页的第二个区域使用了零宽度的 `viewBox`。
 
 ```json
 {
-  "code": "MEDIA_SIZE_MISMATCH",
-  "error": "第 2 页，第 2 个区域，SVG 尺寸须为 28 × 2 mm，viewBox 应为 0 0 28 2",
+  "code": "INVALID_SVG",
+  "error": "第 2 页，第 2 个区域，SVG viewBox 须包含四个有限数值，宽高须为正数",
   "page": 2,
   "region": 2
 }

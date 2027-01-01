@@ -1,5 +1,5 @@
 //! Region coordinates are in millimetres on the unrotated paper.
-use super::{svg, Error};
+use super::{composite, svg, Error, LayerInk};
 use crate::{
     breaks,
     core::{Media, MAX_MEDIA_WIDTH_DOTS, MAX_VALUE, MIN_FONT_SIZE},
@@ -60,25 +60,40 @@ impl Region {
             .ok_or_else(|| Error::new("INVALID_REGION", "区域宽高换算后须至少各有一个打印点"))
     }
 
-    fn paint(&self, media: &Media, canvas: &mut Pixmap) -> Result<(), Error> {
+    fn paint(&self, media: &Media, canvas: &mut Pixmap) -> Result<LayerInk, Error> {
         let rect = self.bounds(media)?;
-        match &self.content {
-            Content::Text { text } => paint_text(text, rect, canvas),
-            Content::Svg { svg } => svg::paint(svg, (self.w, self.h), rect, canvas),
-        }
+        let size = (rect.width(), rect.height());
+        let layer = match &self.content {
+            Content::Text { text } => paint_text(text, size)?,
+            Content::Svg { svg } => svg::render(svg, svg::Viewport::Region(self.w, self.h), size)?,
+        };
+        Ok(composite(media, canvas, rect.x(), rect.y(), &layer))
     }
 }
 
-pub(super) fn render(regions: &[Region], media: &Media, canvas: &mut Pixmap) -> Result<(), Error> {
+pub(super) fn render(
+    regions: &[Region],
+    media: &Media,
+    canvas: &mut Pixmap,
+) -> Result<Vec<LayerInk>, Error> {
     if regions.is_empty() {
         return Err(Error::new("INVALID_REGION", "每页至少需要一个区域"));
     }
-    for (index, region) in regions.iter().enumerate() {
-        region
-            .paint(media, canvas)
-            .map_err(|e| e.at_region(index + 1))?;
+    if regions
+        .iter()
+        .all(|region| matches!(&region.content, Content::Text {text} if text.trim().is_empty()))
+    {
+        return Err(Error::new("INVALID_REGION", "整张标签没有可打印内容"));
     }
-    Ok(())
+    regions
+        .iter()
+        .enumerate()
+        .map(|(index, region)| {
+            region
+                .paint(media, canvas)
+                .map_err(|e| e.at_region(index + 1))
+        })
+        .collect()
 }
 
 fn font_error(message: String) -> Error {
@@ -90,42 +105,40 @@ fn font_error(message: String) -> Error {
     Error::new(code, message)
 }
 
-fn paint_text(text: &str, rect: IntRect, canvas: &mut Pixmap) -> Result<(), Error> {
-    if text.trim().is_empty() || text.len() > MAX_VALUE {
+fn paint_text(text: &str, (width, height): (u32, u32)) -> Result<Pixmap, Error> {
+    if text.len() > MAX_VALUE {
         return Err(Error::new(
             "INVALID_REGION",
-            format!("区域文字不能为空或超过 {MAX_VALUE} 字节"),
+            format!("区域文字不能超过 {MAX_VALUE} 字节"),
         ));
+    }
+    let mut canvas =
+        Pixmap::new(width, height).ok_or_else(|| Error::new("RENDER_ERROR", "无法分配文字图层"))?;
+    if text.trim().is_empty() {
+        return Ok(canvas);
     }
     // Treat user text literally, including braces. Measure before drawing anything:
     // the editor's overflow fallback would let ink spill into adjacent regions.
     let marks = breaks::allowed(&Default::default(), text);
-    let plan = text_layout::fit(
-        text,
-        rect.width(),
-        rect.height(),
-        MAX_MEDIA_WIDTH_DOTS,
-        &marks,
-        false,
-    )
-    .map_err(font_error)?
-    .ok_or_else(|| {
-        Error::new(
-            "TEXT_OVERFLOW",
-            format!("最小字号 {MIN_FONT_SIZE} 点仍无法完整显示区域文字"),
-        )
-    })?;
+    let plan = text_layout::fit(text, width, height, MAX_MEDIA_WIDTH_DOTS, &marks, false)
+        .map_err(font_error)?
+        .ok_or_else(|| {
+            Error::new(
+                "TEXT_OVERFLOW",
+                format!("最小字号 {MIN_FONT_SIZE} 点仍无法完整显示区域文字"),
+            )
+        })?;
 
     let black = Color::BLACK.premultiply().to_color_u8();
     let stride = canvas.width() as usize;
-    let mut y = rect.top() as u32 + (rect.height() - plan.height) / 2;
+    let mut y = (height - plan.height) / 2;
     for line in plan.lines {
         if line.trim().is_empty() {
             y += plan.size + plan.gap;
             continue;
         }
         let ink = thermal_font::shape(line, plan.size).map_err(font_error)?;
-        let x = rect.left() as u32 + (rect.width() - ink.width) / 2;
+        let x = (width - ink.width) / 2;
         let start = y as usize * stride + x as usize;
         let rows = ink.ink.chunks_exact(ink.width.div_ceil(8) as usize);
         for (bits, row) in rows.zip(canvas.pixels_mut()[start..].chunks_mut(stride)) {
@@ -137,7 +150,7 @@ fn paint_text(text: &str, rect: IntRect, canvas: &mut Pixmap) -> Result<(), Erro
         }
         y += ink.height + plan.gap;
     }
-    Ok(())
+    Ok(canvas)
 }
 
 #[cfg(test)]

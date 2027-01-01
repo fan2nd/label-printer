@@ -188,7 +188,7 @@ mod tests {
     use crate::{
         core::{self, Row, Template},
         device::Model,
-        editor, storage,
+        storage,
     };
 
     #[test]
@@ -237,14 +237,13 @@ mod tests {
         assert!(dither[2..8].contains(&true) && dither[2..8].contains(&false));
         pic.invert = true;
         assert!(mask(pic).iter().zip(&dither).all(|(a, b)| a != b));
-        let scaled = editor::transform(&field, editor::Gesture::Resize, 8, 4);
-        assert_eq!((scaled.w, scaled.h), (16, 12));
+        (field.w, field.h) = (16, 12);
         let template = Template {
             area: Default::default(),
             id: uuid::Uuid::new_v4(),
             name: "测试".into(),
             media,
-            elements: vec![scaled],
+            elements: vec![field],
         };
         let path = tmp.path().join("image.json");
         storage::export_template(&path, &template).unwrap();

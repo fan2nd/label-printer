@@ -277,11 +277,8 @@ fn catalog() -> Result<Value> {
         }
     }
     Ok(json!({
-        "address": address(),
         "media": media,
         "templates": storage::templates()?,
-        // Vault validates this array before it accepts a discovered print center.
-        "presets": [],
         "defaultFontSize": core::DEFAULT_FONT_SIZE,
         "minFontSize": core::MIN_FONT_SIZE,
         "limit": core::MAX_BATCH,
@@ -293,46 +290,7 @@ fn dispatch(c: &mut Connection, method: &str, p: Value) -> Result<Value> {
     match method {
         "catalog" => catalog(),
         "state" => state(c),
-        "jobs" => Ok(state(c)?["jobs"].take()),
         "devices" => Ok(json!(db::machines(c)?)),
-        "edit" => {
-            let mut f: core::Field = decode(&p["field"])?;
-            let size: (u32, u32) = decode(&p["size"])?;
-            let turns: u8 = decode(&p["turns"])?;
-            if turns > 3
-                || size.0 > crate::stock::MAX_MEDIA_LENGTH_DOTS
-                || size.1 > core::MAX_MEDIA_WIDTH_DOTS
-            {
-                return Err("纸张尺寸无效".into());
-            }
-            match p["action"].as_str() {
-                Some("insert") => crate::editor::insert_in_view(
-                    &mut f,
-                    size,
-                    turns,
-                    decode(&p["offset"])?,
-                    0,
-                    decode(&p["insets"])?,
-                ),
-                Some("align") => {
-                    let edge: i64 = decode(&p["edge"])?;
-                    if !(0..=2).contains(&edge) {
-                        return Err("对齐方式无效".into());
-                    }
-                    crate::editor::align(&mut f, size, turns, 0, p["horizontal"] == true, edge)
-                }
-                Some("resize") => {
-                    f = crate::editor::transform(
-                        &f,
-                        crate::editor::Gesture::Resize,
-                        decode(&p["dx"])?,
-                        decode(&p["dy"])?,
-                    )
-                }
-                _ => return Err("请选择编辑操作".into()),
-            }
-            Ok(json!(f))
-        }
         "preview" => print::preview(&p),
         "print" => print::submit(c, p),
         "job" => state(c)?["jobs"]
@@ -623,6 +581,23 @@ fn browser_fixture() {
             LISTEN_PORT.set(l.local_addr().unwrap().port()).unwrap();
             axum::serve(l, router()).await.unwrap();
         });
+}
+
+#[cfg(test)]
+#[test]
+fn retired_methods_and_catalog_keys_are_absent() {
+    let mut c = Connection::open_in_memory().unwrap();
+    db::init(&c).unwrap();
+    for method in ["edit", "jobs"] {
+        assert_eq!(
+            dispatch(&mut c, method, json!({})).unwrap_err(),
+            "不支持的操作"
+        );
+    }
+    let catalog = dispatch(&mut c, "catalog", json!({})).unwrap();
+    assert!(catalog.get("address").is_none() && catalog.get("presets").is_none());
+    assert!(catalog["media"].is_array() && catalog["templates"].is_array());
+    assert!(dispatch(&mut c, "state", json!({})).unwrap()["jobs"].is_array());
 }
 
 #[cfg(test)]

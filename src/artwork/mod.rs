@@ -9,7 +9,7 @@ use crate::{
     stock::{dots_at, Model},
 };
 pub(crate) use regions::Region;
-use resvg::tiny_skia::{Color, IntRect, Pixmap};
+use resvg::tiny_skia::{Color, IntRect, Pixmap, PixmapPaint, Transform};
 
 pub(crate) enum PageContent {
     Svg(String),
@@ -52,6 +52,51 @@ impl Error {
 pub(crate) struct RenderedPage {
     pub sheet: Sheet,
     ink: Ink,
+    pub items: Vec<LayerInk>,
+}
+
+pub(crate) struct LayerInk {
+    pub outside: bool,
+    pub ink: Ink,
+}
+
+fn composite(media: &Media, canvas: &mut Pixmap, x: i32, y: i32, layer: &Pixmap) -> LayerInk {
+    let (along, across) = media.canvas_size();
+    let offset = (canvas.height() - across) / 2;
+    let cut = media.effective_cut();
+    let mut item = LayerInk {
+        outside: false,
+        ink: Ink::empty(),
+    };
+    for (row, pixels) in layer
+        .data()
+        .chunks_exact(4 * layer.width() as usize)
+        .enumerate()
+    {
+        let py = (y as u32 + row as u32).checked_sub(offset);
+        for (column, px) in pixels.chunks_exact(4).enumerate() {
+            if !raster::ink_on_white(px) {
+                continue;
+            }
+            let px = x as u32 + column as u32;
+            if let Some(py) =
+                py.filter(|&py| py < across && px < along && cut.inside_die(px, py, along, across))
+            {
+                item.ink.include(px, py);
+            } else {
+                item.outside = true;
+            }
+        }
+    }
+    canvas.draw_pixmap(
+        x,
+        y,
+        layer.as_ref(),
+        &PixmapPaint::default(),
+        Transform::identity(),
+        None,
+    );
+    item
 }
 
 impl RenderedPage {
@@ -80,14 +125,15 @@ pub(crate) fn render_page(
     let alloc = || Error::new("RENDER_ERROR", "无法分配标签画布");
     let mut canvas = Pixmap::new(length, width).ok_or_else(alloc)?;
     canvas.fill(Color::WHITE);
-    match content {
+    let items = match content {
         PageContent::Svg(source) => {
-            let mm = (f64::from(media.length_mm), f64::from(media.width_mm));
-            let rect = IntRect::from_xywh(0, 0, length, width).ok_or_else(alloc)?;
-            svg::paint(source, mm, rect, &mut canvas)?;
+            let viewport =
+                svg::Viewport::Sheet(f64::from(media.length_mm), f64::from(media.width_mm));
+            let layer = svg::render(source, viewport, (length, width))?;
+            vec![composite(media, &mut canvas, 0, 0, &layer)]
         }
         PageContent::Regions(items) => regions::render(items, media, &mut canvas)?,
-    }
+    };
     // The roll is centred across the head. Crop wide stock without rescaling artwork.
     let (along, across) = media.canvas_size();
     if (length, width) != (along, across) {
@@ -107,6 +153,7 @@ pub(crate) fn render_page(
     Ok(RenderedPage {
         sheet: Sheet::new(pixels, media, head).map_err(render_error)?,
         ink,
+        items,
     })
 }
 
@@ -114,6 +161,31 @@ pub(crate) fn render_page(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn outside_depends_on_the_cut_and_only_on_each_layers_own_ink() {
+        let mut media = Media::for_model(Model::P0);
+        media.cut.radius_dots = 8;
+        let content=PageContent::Regions(serde_json::from_value(json!([
+            {"type":"svg","x":0,"y":0,"w":2,"h":2,"svg":"<svg><rect width='2' height='2'/></svg>"},
+            {"type":"svg","x":0,"y":0,"w":2,"h":2,"svg":"<svg><rect x='1' y='1' width='1' height='1'/></svg>"}
+        ])).unwrap());
+        let page = render_page(Model::P0, &media, &content).unwrap();
+        assert!(page.items[0].outside);
+        assert!(!page.items[1].outside);
+        assert_eq!(
+            page.items[0]
+                .ink
+                .excess_at((0, 0), [8; 4], media.canvas_size()),
+            [8, 0, 8, 0]
+        );
+        assert_eq!(
+            page.items[1]
+                .ink
+                .excess_at((0, 0), [8; 4], media.canvas_size()),
+            [0; 4]
+        );
+    }
 
     #[test]
     fn both_formats_share_actual_dots_after_white_compositing_and_die_cut() {

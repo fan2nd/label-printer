@@ -43,6 +43,12 @@ fn svg_preview_without_a_device_matches_every_queued_copy_on_all_stocks() {
         let p = json!({"format":"svg-v1","model":model,"media_id":media.id,"svg":svg});
         let view = dispatch(&mut c, "preview", p).unwrap();
         assert!(view["warnings"].is_array());
+        assert_eq!(
+            view["items"],
+            json!([{
+                "outside":false, "overflow":false, "error":null, "excess":[0,0,0,0]
+            }])
+        );
         assert_empty(&c);
 
         let device = register(&mut c, *model);
@@ -80,7 +86,7 @@ fn batch(c: &mut Connection, device: &str, labels: &[&str]) -> (Value, Vec<Value
     for text in labels {
         let regions = json!([
             {"type":"svg","x":1,"y":1,"w":4,"h":4,
-             "svg":"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 4 4'><circle cx='2' cy='2' r='1'/></svg>"},
+             "svg":"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'><circle cx='20' cy='20' r='10'/></svg>"},
             {"type":"text","x":6,"y":1,"w":15,"h":10,"text":text}
         ]);
         let p = json!({"format":"regions-v1","model":"P0","media_id":media,"regions":regions});
@@ -95,6 +101,44 @@ fn batch(c: &mut Connection, device: &str, labels: &[&str]) -> (Value, Vec<Value
         }),
         previews,
     )
+}
+
+#[test]
+fn region_reports_follow_input_order_and_independent_ink_before_compositing() {
+    let mut c = queue();
+    let media = Media::for_model(Model::P0);
+    let request = json!({
+        "format":"regions-v1","model":"P0","media_id":media.id,
+        "regions":[
+            {"type":"svg","x":0,"y":3,"w":3,"h":2,
+             "svg":"<svg viewBox='0 0 30 20'><rect width='30' height='20'/></svg>"},
+            {"type":"text","x":0,"y":3,"w":3,"h":2,"text":""},
+            {"type":"svg","x":0,"y":3,"w":3,"h":2,
+             "svg":"<svg viewBox='0 0 3 2'><rect width='3' height='2' fill='white'/></svg>"},
+            {"type":"text","x":4,"y":1,"w":20,"h":10,"text":"3528"}
+        ]
+    });
+    let view = dispatch(&mut c, "preview", request).unwrap();
+    let item = |excess| json!({"error":null,"outside":false,"overflow":false,"excess":excess});
+    let clean = item([0; 4]);
+    assert_eq!(
+        view["items"],
+        json!([item([8, 0, 0, 0]), clean, clean, clean])
+    );
+    assert_eq!(view["warnings"], json!([]));
+    assert_empty(&c);
+}
+
+#[test]
+fn edge_ink_inside_the_die_gives_a_warning_without_overflow() {
+    let mut c = queue();
+    let media = Media::for_model(Model::P0);
+    let p = json!({"format":"svg-v1","model":"P0","media_id":media.id,
+        "svg":"<svg><rect y='4' width='2' height='2'/></svg>"});
+    let view = dispatch(&mut c, "preview", p).unwrap();
+    assert_eq!(view["items"][0]["outside"], false);
+    assert_eq!(view["items"][0]["excess"], json!([8, 0, 0, 0]));
+    assert_eq!(view["warnings"].as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -265,11 +309,11 @@ fn malformed_or_mixed_formats_never_fall_back_to_template_printing() {
         "INVALID_REGION"
     );
     p["regions"] =
-        json!([{"type":"svg","x":1.5,"y":2,"w":6,"h":5,"svg":"<svg viewBox='0 0 5 6'/>"}]);
+        json!([{"type":"svg","x":1.5,"y":2,"w":6,"h":5,"svg":"<svg viewBox='0 0 5 0'/>"}]);
     let e = dispatch(&mut c, "preview", p).unwrap_err();
     assert_eq!(
         (e.code, e.page, e.region),
-        ("MEDIA_SIZE_MISMATCH", Some(1), Some(1))
+        ("INVALID_SVG", Some(1), Some(1))
     );
     assert_empty(&c);
 }

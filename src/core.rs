@@ -1415,6 +1415,96 @@ mod tests {
     }
 
     #[test]
+    fn rotated_text_image_and_barcode_keep_their_ink_after_template_roundtrip() {
+        use base64::Engine;
+        for kind in [Kind::Image, Kind::Text, Kind::Barcode] {
+            let mut original = Template::example().elements.remove(0);
+            original.kind = kind;
+            original.w = 16;
+            original.h = 8;
+            original.text = "AB".into();
+            original.module_size = Some(1);
+            if kind == Kind::Image {
+                let gray = base64::engine::general_purpose::STANDARD.encode([0u8, 255, 0, 0]);
+                original.picture = Some(
+                    serde_json::from_value(serde_json::json!({
+                        "width":2, "height":2, "gray":gray,
+                        "threshold":128, "dither":false, "invert":false
+                    }))
+                    .unwrap(),
+                );
+            }
+            let row = Row::new();
+            let (art, svg) = editor_art(&original, &row, "", 0).unwrap();
+            let expected = crate::raster::ink_mask(&svg).unwrap();
+            for t in 0..4 {
+                let mut template = Template::default();
+                let mut item = original.clone();
+                item.rotation = (4 - t) % 4 * 90;
+                template.elements.push(item);
+                let restored: Template =
+                    serde_json::from_slice(&serde_json::to_vec(&template).unwrap()).unwrap();
+                let (f, svg) = editor_art(&restored.elements[0], &row, "", 0).unwrap();
+                let pixels = crate::raster::ink_mask(&svg).unwrap();
+                let (w, h) = f.footprint();
+                for y in 0..h {
+                    for x in 0..w {
+                        let (sx, sy) = match t {
+                            1 => (h - 1 - y, x),
+                            2 => (w - 1 - x, h - 1 - y),
+                            3 => (y, w - 1 - x),
+                            _ => (x, y),
+                        };
+                        assert_eq!(
+                            pixels[(y * w + x) as usize],
+                            expected[(sy * art.w + sx) as usize],
+                            "{kind:?} view {t}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn template_roundtrip_preserves_layer_paint_order() {
+        let mut template = Template::default();
+        for x in [11, 22, 33] {
+            let mut item = Template::example().elements.remove(0);
+            item.kind = Kind::Rectangle;
+            item.y = 8;
+            item.w = 84;
+            item.h = 84;
+            item.x = x;
+            template.elements.push(item);
+        }
+        let ids: Vec<_> = template.elements.iter().map(|item| item.id).collect();
+        template.elements.reverse();
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("layers.json");
+        crate::storage::export_template(&file, &template).unwrap();
+        let saved = crate::storage::import_template(&file).unwrap();
+        assert_eq!(
+            saved.elements.iter().map(|f| f.id).collect::<Vec<_>>(),
+            [ids[2], ids[1], ids[0]]
+        );
+        let row = Row::new();
+        let svg = render_svg(&saved, &row, "1").unwrap();
+        let positions = [33, 22, 11].map(|x| svg.find(&format!("translate({x} 8)")).unwrap());
+        assert!(positions[0] < positions[1] && positions[1] < positions[2]);
+        let items: Vec<_> = saved
+            .elements
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let (bounds, art) = editor_art(f, &row, "1", i).unwrap();
+                (bounds, Some(art))
+            })
+            .collect();
+        assert_eq!(draft_svg(&saved.media, &items), svg);
+    }
+
+    #[test]
     fn diagonal_lines_reach_both_ends_without_filling_their_box() {
         let mut f = Template::example().elements.remove(0);
         (f.kind, f.w, f.h) = (Kind::Line, 53, 31);
